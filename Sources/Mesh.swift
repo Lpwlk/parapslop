@@ -213,16 +213,19 @@ struct Tiles {
         _modify { yield &m[key(q), default: Mesh()] }
     }
     private func key(_ q: V3) -> Int { Int(floor(q.x / size) + 50) * 100 + Int(floor(q.z / size) + 50) }
-    func attach(to root: SCNNode, _ mat: SCNMaterial, shadow: Bool = true) {
-        for v in m.values where !v.p.isEmpty { root.addChildNode(v.node(mat, shadow: shadow)) }
-    }
-    /// Same, switching to a simpler copy of each tile beyond `distance`. Both must use the same tile size.
+    /// Each tile stands at its own centre: the renderer measures the distance for its level of detail from there.
+    private func centre(_ m: Mesh) -> V3 { let lo = m.p.reduce(m.p[0]) { simd_min($0, $1) }, hi = m.p.reduce(m.p[0]) { simd_max($0, $1) }; return (lo + hi) / 2 }
+    private func moved(_ m: Mesh, _ c: V3) -> Mesh { var q = m; for i in q.p.indices { q.p[i] -= c }; return q }
+    /// Switches to a simpler copy of each tile beyond `distance`. Both must use the same tile size.
     func attach(to root: SCNNode, _ mat: SCNMaterial, far: Tiles, beyond distance: Float) {
         for (k, v) in m where !v.p.isEmpty {
-            let nd = v.node(mat, shadow: false)
+            let at = centre(v), nd = moved(v, at).node(mat, shadow: false)
+            nd.simdPosition = at
             if let f = far.m[k], !f.p.isEmpty {
-                nd.geometry!.levelsOfDetail = [SCNLevelOfDetail(geometry: f.geometry(mat), worldSpaceDistance: CGFloat(distance))]
-                let c = f.node(shadowOnly)
+                let s = moved(f, at)
+                nd.geometry!.levelsOfDetail = [SCNLevelOfDetail(geometry: s.geometry(mat), worldSpaceDistance: CGFloat(distance))]
+                let c = s.node(shadowOnly)
+                c.simdPosition = at
                 c.categoryBitMask = shadowCategory
                 root.addChildNode(c)
             }

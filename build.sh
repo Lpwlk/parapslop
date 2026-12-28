@@ -4,9 +4,9 @@ set -e
 cd "$(dirname "$0")"
 APP=Parapslop.app
 mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
-swiftc -O -swift-version 5 -enforce-exclusivity=unchecked Sources/*.swift -o $APP/Contents/MacOS/Parapslop
+swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -enforce-exclusivity=unchecked Sources/*.swift -o $APP/Contents/MacOS/Parapslop
 [[ -f AppIcon.icns ]] && cp AppIcon.icns $APP/Contents/Resources/
-[[ -d Maps ]] && rsync -a --delete Maps/ $APP/Contents/Resources/Maps/
+[[ -d Maps ]] && rsync -a --delete --delete-excluded --exclude "near*.jpg" Maps/ $APP/Contents/Resources/Maps/
 cat > $APP/Contents/Info.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

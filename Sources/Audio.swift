@@ -1,11 +1,15 @@
 import AVFoundation
 
-/// Everything you hear is synthesised here: wind, variometer and effects.
+/// Everything you hear is synthesised here: wind, variometer, effects and music.
 final class Audio {
     private let engine = AVAudioEngine()
     // Written by the game, read by the audio thread. Single-word values, so a late read is harmless.
     var climb: Float = 0, wind: Float = 0
     var active = false, muted = false
+    var volume: Float = 1
+    /// Music on or off, and how well the flight is climbing.
+    var music = true
+    private var tune = Music(rate: 44100)
 
     private struct Voice { var f0: Float = 0, f1: Float = 0, dur: Float = 0, t: Float = 0, noise: Float = 0, vol: Float = 0 }
     private var voices = [Voice](repeating: Voice(), count: 12)
@@ -29,6 +33,7 @@ final class Audio {
             }
             let out = UnsafeMutableAudioBufferListPointer(abl)[0].mData!.assumingMemoryBound(to: Float.self)
             let on = self.active, c = self.climb, tw = on ? self.wind : 0
+            self.tune.lift += (min(max(c / 4, 0), 1) - self.tune.lift) * 0.02
             for n in 0..<Int(count) {
                 seed = seed &* 1664525 &+ 1013904223
                 let white = Float(seed >> 8) / Float(1 << 23) - 1
@@ -59,7 +64,10 @@ final class Audio {
                     let e = min(1, v.t * 300) * (1 - x) * (1 - x)
                     s += ((1 - v.noise) * sinf(vp[i] * 2 * .pi) + v.noise * white) * e * v.vol
                 }
-                gain += ((self.muted ? 0 : 1) - gain) * 0.001
+                // Music steps back while the vario talks
+                self.tune.level = self.music ? (on ? 0.62 - 0.30 * env : 0.85) : 0
+                s += self.tune.next()
+                gain += ((self.muted ? 0 : self.volume) - gain) * 0.001
                 out[n] = tanhf(s * gain)
             }
             return noErr
@@ -80,7 +88,8 @@ final class Audio {
     }
     func chime() { play([(660, 660, 0.3, 0, 0, 0.15), (880, 880, 0.45, 0.09, 0, 0.15)]) }
     func fanfare() {
-        play([523, 659, 784, 1047].enumerated().map { (Float($1), Float($1), $0 == 3 ? 1.1 : 0.4, Float($0) * 0.13, 0, 0.2) })
+        let notes: [Float] = [523, 659, 784, 1047]
+        for (k, f) in notes.enumerated() { let long: Float = k == 3 ? 1.1 : 0.4; play([(f, f, long, Float(k) * 0.13, 0, 0.2)]) }
     }
     func thud() { play([(130, 35, 0.5, 0, 0.25, 0.7), (0, 0, 0.4, 0, 1, 0.25)]) }
     func splash() { play([(0, 0, 1.1, 0, 1, 0.4), (300, 80, 0.4, 0, 0.2, 0.3)]) }

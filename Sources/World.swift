@@ -26,7 +26,6 @@ struct RNG: RandomNumberGenerator {
 }
 
 struct Thermal { var c: V2; var radius: Float; var strength: Float }
-struct Tree { var pos: V3; var h: Float; var r: Float }
 
 final class World {
     /// The real place this world shows, or nil for an invented valley.
@@ -42,13 +41,38 @@ final class World {
     let seed: UInt64
     let name: String
     private(set) var hs: [Float]
+    /// Ground measured every metre, laid over the main grid. Drawn and landed on exactly alike.
+    struct Patch {
+        static let n = 1201, half: Float = 600, edge: Float = 36
+        let c: V2
+        var hs: [Float]
+        /// Distance inside the border, negative outside.
+        func inset(_ p: V2) -> Float { Patch.half - max(abs(p.x - c.x), abs(p.y - c.y)) }
+    }
+    private(set) var patches: [Patch] = []
     var thermals: [Thermal] = []
     var gaps: [Gap] = []
-    var trees: [Tree] = []
-    private var treeGrid: [Int: [Int]] = [:]
+    /// Set once by growWoods.
+    var woods = Woods(half: 10)
+    /// Winds and thermals, set once everything stands.
+    private(set) var air: Air!
+    var weather = Weather.fine
     var houses: [(pos: V3, yaw: Float, s: Float)] = []
     var launch = V3()
     var launchHeading: Float = 0
+    /// Every place to take off from. Most have one; Saint-Hilaire has two, as in life.
+    struct Start {
+        var name: String, at: V3, heading: Float
+        /// The meadow in front of a take-off, kept free of trees.
+        func clears(_ p: V2) -> Bool {
+            let d: V2 = p - V2(at.x, at.z), a = V2(sin(heading), -cos(heading))
+            let along: Float = dot(d, a), side: Float = abs(d.x * a.y - d.y * a.x)
+            return length(d) < 45 || (along > 0 && along < 220 && side < 26 + along * 0.12)
+        }
+    }
+    private(set) var starts: [Start] = []
+    private(set) var start = 0
+    func takeOff(from i: Int) { guard starts.indices.contains(i) else { return }; start = i; launch = starts[i].at; launchHeading = starts[i].heading }
     var lz = V3()
     var wind = V2()
     private(set) var lake = V2()
@@ -59,6 +83,9 @@ final class World {
         h ^= h >> 29
         return Float(h & 0xFFFFFF) / Float(0xFFFFFF)
     }
+    /// A fixed random number for a square, and a smooth field of them.
+    func speck(_ x: Int, _ y: Int, _ k: UInt64) -> Float { hash(x, y, k) }
+    func speckle(_ p: V2, _ k: UInt64) -> Float { noise(p, k) }
     private func noise(_ p: V2, _ k: UInt64) -> Float {
         let fx = floor(p.x), fy = floor(p.y), ix = Int(fx), iy = Int(fy)
         var t = V2(p.x - fx, p.y - fy)
@@ -127,8 +154,8 @@ final class World {
     init(seed: UInt64, map: String? = nil) {
         self.seed = seed
         real = map.flatMap { RealMap($0) }
-        cells = real == nil ? 960 : 1200
-        cell = real == nil ? 5 : 8
+        cells = real == nil ? 1200 : 2400
+        cell = 4
         half = Float(cells) * cell / 2
         seaLevel = real?.info.base ?? 1900
         cloudBase = real.map { $0.info.cloud - $0.info.base } ?? 1080
@@ -155,6 +182,7 @@ final class World {
             }
         }
         hs = made
+        erode(&r)
 
         // Landing zone: the gentlest dry spot, then flattened.
         var best = Float.infinity
@@ -200,7 +228,8 @@ final class World {
                 launchHeading = atan2(dir.x, -dir.y)
             }
         }
-        carveLaunch()
+        shape(launchRun())
+        launch.y = height(launch.x, launch.z) + 20
         let lp = V2(launch.x, launch.z)
         // Wind blows roughly up the launch slope, as every pilot hopes.
         let wa = r.f(-0.5, 0.5), up = normalize(lp - lzc)
@@ -217,53 +246,131 @@ final class World {
 
         placeGaps(&r)
 
-        for _ in 0..<60000 where trees.count < 2600 {
-            let p = V2(r.f(-1, 1), r.f(-1, 1)) * 2100
-            let h = height(p.x, p.y)
-            if h < 8 || h > 235 || normal(p.x, p.y).y < 0.72 { continue }
-            if forest(p) < 0.46 + 0.1 * smooth(120, 235, h) || ice(p) > 0.02 || distance(p, lzc) < 175 || distance(p, lp) < 90 || nearGap(p) { continue }
-            plant(Tree(pos: V3(p.x, h, p.y), h: r.f(11, 20), r: r.f(3, 5)))
-        }
         for _ in 0..<400 where houses.count < 22 {
             let a = r.f(0, 2 * .pi), p = lzc + V2(cos(a), sin(a)) * r.f(190, 330)
             let h = height(p.x, p.y)
             if h < 6 || normal(p.x, p.y).y < 0.93 || nearGap(p) || houses.contains(where: { distance(V2($0.pos.x, $0.pos.z), p) < 30 }) { continue }
             houses.append((V3(p.x, h, p.y), r.f(0, 6.28), r.f(0.9, 1.4)))
         }
+        growWoods()
+        air = Air(self)
     }
 
     /// Middle of the sharp photo over launch (0) and landing (1).
     func spot(_ i: Int) -> V2 { real.map { V2($0.info.spots[i][0], $0.info.spots[i][1]) } ?? V2() }
 
-    /// A take-off slope with room to lay out the wing and run: never flatter than 30% for the first 90 m.
-    private func carveLaunch() {
-        let l = V2(launch.x, launch.z), a = V2(sin(launchHeading), -cos(launchHeading)), base = height(l.x, l.y), n = cells + 1, k = Int(140 / cell), c = (l + half) / cell
-        for j in max(0, Int(c.y) - k)...min(n - 1, Int(c.y) + k) { for i in max(0, Int(c.x) - k)...min(n - 1, Int(c.x) + k) {
-            let d = V2(Float(i), Float(j)) * cell - half - l, along = dot(d, a), side = abs(d.x * a.y - d.y * a.x), h = hs[j * n + i]
-            let w = (1 - smooth(11, 34, side)) * smooth(-34, -16, along) * (1 - smooth(90, 125, along))
-            let want = along > 0 ? min(h, base - 0.30 * along) : base - along * 0.10
-            hs[j * n + i] = lerp(h, want, w)
-        } }
-        launch.y = height(l.x, l.y) + 20
+    /// The run at launch: natural ground, cut down only where it is flatter than 30% in the first 90 m, with gently sloping sides.
+    private func launchRun() -> (V2, Float) -> Float {
+        let l = V2(launch.x, launch.z), a = V2(sin(launchHeading), -cos(launchHeading)), base = height(l.x, l.y)
+        return { p, h in
+            let d = p - l, along = dot(d, a), side = abs(d.x * a.y - d.y * a.x)
+            if along > 190 || along < -60 || side > 160 { return h }
+            // Behind the pilot, just enough even ground for the wing
+            if along <= 0 { return lerp(h, base - along * 0.22, (1 - smooth(9, 26, side)) * smooth(-30, -11, along)) }
+            // Cut only what is in the way; the banks rise at an easy 38%.
+            let bank = max(0, side - 13), cut = base - 0.30 * along + bank * bank / (bank + 14) * 0.38
+            return lerp(h, min(h, cut), (1 - smooth(90, 190, along)) * (1 - smooth(110, 160, side)))
+        }
+    }
+    /// Applies a change to every grid that knows about the ground.
+    private func shape(_ f: (V2, Float) -> Float) {
+        let n = cells + 1
+        for j in 0..<n { for i in 0..<n { hs[j * n + i] = f(V2(Float(i), Float(j)) * cell - half, hs[j * n + i]) } }
+        for k in patches.indices { let c = patches[k].c
+            for j in 0..<Patch.n { for i in 0..<Patch.n { patches[k].hs[j * Patch.n + i] = f(c - Patch.half + V2(Float(i), Float(j)), patches[k].hs[j * Patch.n + i]) } }
+        }
+    }
+
+    /// Rain on the invented mountains: drops run downhill, dig gullies where they are fast and leave fans where they slow down.
+    private func erode(_ r: inout RNG) {
+        let n = cells + 1, k = cell
+        var hold = [Float](repeating: 0, count: n * n)                      // how much each point may change
+        hold.withUnsafeMutableBufferPointer { b in
+            let o = b.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: n) { j in for i in 0..<n {
+                let p = V2(Float(i), Float(j)) * cell - half
+                o[j * n + i] = smooth(0, 220, half - max(abs(p.x), abs(p.y))) * smooth(4, 26, hs[j * n + i]) * (1 - ice(p))
+            } }
+        }
+        var brush: [(Int, Float)] = []
+        for y in -2...2 { for x in -2...2 { let w = 2.6 - length(V2(Float(x), Float(y))); if w > 0 { brush.append((y * n + x, w)) } } }
+        let sum = brush.reduce(Float(0)) { $0 + $1.1 }
+        brush = brush.map { ($0.0, $0.1 / sum) }
+        hs.withUnsafeMutableBufferPointer { hb in hold.withUnsafeBufferPointer { mb in brush.withUnsafeBufferPointer { bb in
+            let h = hb.baseAddress!, m = mb.baseAddress!
+            for _ in 0..<170_000 {
+                var p = V2(r.f(4, Float(n) - 5), r.f(4, Float(n) - 5)), d = V2(), speed: Float = 1, water: Float = 1, load: Float = 0
+                for _ in 0..<56 {
+                    let i = Int(p.x), j = Int(p.y), u = p.x - Float(i), v = p.y - Float(j), q = j * n + i
+                    let a = h[q], b = h[q + 1], c = h[q + n], e = h[q + n + 1]
+                    let g = V2((b - a) * (1 - v) + (e - c) * v, (c - a) * (1 - u) + (e - b) * u) / k, was = (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + e * u) * v
+                    d = d * 0.12 - g * 0.88
+                    let l = length(d); if l < 1e-4 { break }
+                    d /= l
+                    let to = p + d
+                    if to.x < 4 || to.y < 4 || to.x > Float(n) - 5 || to.y > Float(n) - 5 { break }
+                    let i2 = Int(to.x), j2 = Int(to.y), u2 = to.x - Float(i2), v2 = to.y - Float(j2), q2 = j2 * n + i2
+                    let now = (h[q2] * (1 - u2) + h[q2 + 1] * u2) * (1 - v2) + (h[q2 + n] * (1 - u2) + h[q2 + n + 1] * u2) * v2, dh = now - was
+                    let room = max(-dh / k, 0.01) * speed * water * 8.5
+                    if load > room || dh > 0 {
+                        let s = (dh > 0 ? min(dh, load) : (load - room) * 0.25) * m[q]
+                        load -= s
+                        h[q] += s * (1 - u) * (1 - v); h[q + 1] += s * u * (1 - v); h[q + n] += s * (1 - u) * v; h[q + n + 1] += s * u * v
+                    } else {
+                        let s = min((room - load) * 0.28, -dh) * m[q]
+                        for (o, w) in bb { h[q + o] -= s * w }
+                        load += s
+                    }
+                    speed = min(sqrt(max(speed * speed - dh * 0.35, 0)), 5); water *= 0.975
+                    p = to
+                }
+            }
+            // Loose ground settles: single points that stick out of their surroundings are taken down, broad shapes stay.
+            for _ in 0..<3 {
+                let old = UnsafeMutablePointer<Float>.allocate(capacity: n * n); old.update(from: h, count: n * n); defer { old.deallocate() }
+                DispatchQueue.concurrentPerform(iterations: n - 2) { j in for i in 1..<(n - 1) {
+                    let q = (j + 1) * n + i, mean = (old[q - 1] + old[q + 1] + old[q - n] + old[q + n]) * 0.17 + (old[q - n - 1] + old[q - n + 1] + old[q + n - 1] + old[q + n + 1]) * 0.08, off = abs(old[q] - mean)
+                    h[q] += (mean - old[q]) * smooth(0.25, 1.8, off) * 0.85 * m[q]
+                } }
+            }
+        } } }
     }
 
     /// Fits launch, landing, air and gaps to a real place.
     private func settle(_ m: RealMap, _ r: inout RNG) {
-        let n = cells + 1, f = V2(m.info.field[0], m.info.field[1]), l = V2(m.info.launch[0], m.info.launch[1])
-        var h = [Float](repeating: 0, count: n * n)
-        for j in 0..<n { for i in 0..<n { h[j * n + i] = m.fine[j * 2 * RealMap.n + i * 2] } }
-        hs = h
-        let level = height(f.x, f.y)
+        let f = V2(m.info.field[0], m.info.field[1]), l = V2(m.info.launch[0], m.info.launch[1])
+        hs = m.fine
+        // The sharp patches fade into the main grid along their border
+        patches = m.sharp.enumerated().map { k, s in
+            var q = Patch(c: spot(k), hs: s)
+            for j in 0..<Patch.n { for i in 0..<Patch.n {
+                let p = q.c - Patch.half + V2(Float(i), Float(j)), w = smooth(Patch.edge + 4, Patch.edge + 54, q.inset(p))
+                if w < 1 { q.hs[j * Patch.n + i] = lerp(height(p.x, p.y), q.hs[j * Patch.n + i], w) }
+            } }
+            return q
+        }
         // The target needs a level field under it.
-        let c = (f + half) / cell, k = 13
-        for j in (Int(c.y) - k)...(Int(c.y) + k) { for i in (Int(c.x) - k)...(Int(c.x) + k) {
-            let d = distance(V2(Float(i), Float(j)) * cell - half, f)
-            hs[j * n + i] = lerp(level, hs[j * n + i], smooth(48, 95, d))
-        } }
+        let level = height(f.x, f.y)
+        shape { p, h in lerp(level, h, smooth(48, 95, distance(p, f))) }
         lz = V3(f.x, level, f.y)
-        launch = V3(l.x, height(l.x, l.y) + 20, l.y)
-        launchHeading = m.info.look * .pi / 180
-        carveLaunch()
+        let places = m.info.starts ?? [.init(name: "", pos: [l.x, l.y], look: m.info.look)]
+        for s in places {
+            launch = V3(s.pos[0], height(s.pos[0], s.pos[1]) + 20, s.pos[1]); launchHeading = s.look * .pi / 180
+            shape(launchRun())
+            launch.y = height(launch.x, launch.z) + 20
+            starts.append(Start(name: s.name, at: launch, heading: launchHeading))
+        }
+        for i in starts.indices { starts[i].at.y = height(starts[i].at.x, starts[i].at.z) + 20 }
+        takeOff(from: 0)
+        // Grass, trees and shadows read the main grid: give it the sharper values where there are any
+        let n = cells + 1
+        for q in patches {
+            let a = (q.c - Patch.half + half) / cell
+            for j in max(Int(a.y), 0)...min(Int(a.y) + 301, n - 1) { for i in max(Int(a.x), 0)...min(Int(a.x) + 301, n - 1) {
+                let p = V2(Float(i), Float(j)) * cell - half
+                if q.inset(p) > Patch.edge { hs[j * n + i] = height(p.x, p.y) }
+            } }
+        }
         lake = f + V2(9999, 0)
         if m.info.lake {                                // boats go where the open water is widest
             var best: Float = 0
@@ -274,7 +381,9 @@ final class World {
                 if r > best { best = r; lake = p }
             }
         }
-        let ahead = V2(sin(launchHeading), -cos(launchHeading)), wa = r.f(-0.4, 0.4), w = -ahead
+        var facing = V2()
+        for s in starts { facing += V2(sin(s.heading), -cos(s.heading)) }
+        let ahead = normalize(facing), wa = r.f(-0.4, 0.4), w = -ahead
         wind = V2(w.x * cos(wa) - w.y * sin(wa), w.x * sin(wa) + w.y * cos(wa)) * r.f(1, 2.6)
 
         // Thermals rise from spurs and slopes between the valley and launch, most of them along the way down.
@@ -294,20 +403,26 @@ final class World {
         // Mown approach around the target, and an open meadow in front of the launch
         let q = RealMap.step
         for j in stride(from: -RealMap.half, through: RealMap.half, by: q) { for i in stride(from: -RealMap.half, through: RealMap.half, by: q) {
-            let p = V2(i, j), d = p - l, along = dot(d, ahead), side = abs(d.x * ahead.y - d.y * ahead.x)
-            guard distance(p, f) < 135 || length(d) < 45 || (along > 0 && along < 220 && side < 26 + along * 0.12) else { continue }
+            let p = V2(i, j)
+            guard distance(p, f) < 135 || starts.contains(where: { $0.clears(p) }) else { continue }
             m.canopy[Int((j + RealMap.half) / q + 0.5) * RealMap.n + Int((i + RealMap.half) / q + 0.5)] = 0
         } }
         placeGaps(&r)
+        growWoods()
+        m.raise(height)
+        air = Air(self)
     }
-
-    private func key(_ x: Float, _ z: Float) -> Int { Int(floor(x / 40) + 500) * 1000 + Int(floor(z / 40) + 500) }
 
     /// Terrain height, interpolated on the same triangles that are drawn.
     func height(_ x: Float, _ z: Float) -> Float {
-        let n = cells + 1
-        let u = clamp((x + half) / cell, 0, Float(cells) - 0.001)
-        let v = clamp((z + half) / cell, 0, Float(cells) - 0.001)
+        for q in patches where abs(x - q.c.x) < Patch.half - 0.01 && abs(z - q.c.y) < Patch.half - 0.01 {
+            return World.tent(q.hs, Patch.n - 1, x - q.c.x + Patch.half, z - q.c.y + Patch.half)
+        }
+        return World.tent(hs, cells, (x + half) / cell, (z + half) / cell)
+    }
+    /// Height on a square grid, each square split into two triangles.
+    @inline(__always) private static func tent(_ hs: [Float], _ cells: Int, _ x: Float, _ z: Float) -> Float {
+        let n = cells + 1, u = clamp(x, 0, Float(cells) - 0.001), v = clamp(z, 0, Float(cells) - 0.001)
         let i = Int(u), j = Int(v), fu = u - Float(i), fv = v - Float(j)
         let a = hs[j * n + i], b = hs[j * n + i + 1], c = hs[(j + 1) * n + i], d = hs[(j + 1) * n + i + 1]
         return fu + fv < 1 ? a + (b - a) * fu + (c - a) * fv : d + (c - d) * (1 - fu) + (b - d) * (1 - fv)
@@ -318,34 +433,19 @@ final class World {
         return normalize(V3(height(x - e, z) - height(x + e, z), 2 * e, height(x, z - e) - height(x, z + e)))
     }
 
-    /// Vertical speed of the air: thermals plus wind deflected up (or down) slopes.
-    func lift(_ p: V3, day: Float, boost: Float = 1) -> Float {
-        let g = ground(p), agl = p.y - g
-        var w: Float = 0
-        let env = smooth(0, 60, agl) * (1 - smooth(cloudBase - 90, cloudBase, p.y)) * day
-        for t in thermals {
-            let d = distance(t.c, V2(p.x, p.z)) / (t.radius * boost)
-            if d < 2.5 { w += t.strength * boost * env * (exp(-d * d) * 1.05 - 0.16 * exp(-(d - 1.6) * (d - 1.6) * 5)) }
+    /// Altitude of the roof over a point, in towns and in the invented village.
+    func roof(_ p: V2) -> Float? {
+        if let m = real { return m.roof(p) }
+        for (i, h) in houses.enumerated() {
+            let d = p - V2(h.pos.x, h.pos.z)
+            if length_squared(d) > 480 { continue }
+            let s = i == 0 ? 1.1 : h.s, c = cos(h.yaw), n = sin(h.yaw), q = V2(d.x * c - d.y * n, d.x * n + d.y * c) / s
+            if i == 0 {
+                if abs(q.x) < 2.7, q.y > -11.2, q.y < -5.8 { return h.pos.y + 30 * s }
+                if abs(q.x) < 4.7, q.y > -6.2, q.y < 12.2 { return h.pos.y + 12 * s }
+            } else if abs(q.x) < 6.3, abs(q.y) < 5.2 { return h.pos.y + (9.4 - abs(q.y) * 0.65) * s }
         }
-        let e: Float = 40
-        let grad = V2(height(p.x + e, p.z) - height(p.x - e, p.z), height(p.x, p.z + e) - height(p.x, p.z - e)) / (2 * e)
-        return w + clamp(dot(grad, wind) * 1.7, -1.5, 4.5) * exp(-max(agl, 0) / 110)
+        return nil
     }
-
-    func plant(_ t: Tree) {
-        treeGrid[key(t.pos.x, t.pos.z), default: []].append(trees.count)
-        trees.append(t)
-    }
-    func hitsTree(_ p: V3) -> Bool {
-        if let m = real { let c = m.trees(V2(p.x, p.z)); if c > 3, p.y - ground(p) < c * 0.8 { return true } }
-        for dx in -1...1 {
-            for dz in -1...1 {
-                for i in treeGrid[key(p.x + Float(dx) * 40, p.z + Float(dz) * 40)] ?? [] {
-                    let t = trees[i], up = p.y - t.pos.y
-                    if up < t.h, distance(V2(t.pos.x, t.pos.z), V2(p.x, p.z)) < t.r * (1 - up / t.h) + 1 { return true }
-                }
-            }
-        }
-        return false
-    }
+    func hitsTree(_ p: V3) -> Bool { woods.hit(p) }
 }

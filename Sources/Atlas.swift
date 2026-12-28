@@ -41,11 +41,11 @@ final class Atlas: SKNode {
         removeAllChildren()
         let S = Atlas.size
         let bg = SKShapeNode(rect: CGRect(x: -S.width / 2, y: -S.height / 2, width: S.width, height: S.height), cornerRadius: 24)
-        bg.fillColor = NSColor(srgbRed: 0.035, green: 0.06, blue: 0.13, alpha: 0.96)
-        bg.strokeColor = NSColor(white: 1, alpha: 0.18)
+        bg.fillColor = Theme.solid
+        bg.strokeColor = Theme.edge
         addChild(bg)
-        text("MAPS", 32, -S.width / 2 + 32, S.height / 2 - 40, 0xFFFFFF)
-        text("Haute-Savoie at true scale", 15, S.width / 2 - 32, S.height / 2 - 40, 0x9FB0D0, .right, bold: false)
+        text("MAPS", 32, -S.width / 2 + 32, S.height / 2 - 40, 0xFFF1E0)
+        text("The French Alps at true scale", 15, S.width / 2 - 32, S.height / 2 - 40, 0xC9A98A, .right, bold: false)
         for (i, e) in entries.enumerated() {
             let c = center(i), r = CGRect(x: -cw / 2, y: -ch / 2, width: cw, height: ch)
             let crop = SKCropNode(), mask = SKShapeNode(rect: r, cornerRadius: 14)
@@ -58,25 +58,25 @@ final class Atlas: SKNode {
             }
             if let t = Atlas.pictures[key] {
                 let s = SKSpriteNode(texture: t); s.setScale(max(cw / t.size().width, ch / t.size().height)); crop.addChild(s)
-            } else { crop.addChild(SKSpriteNode(color: hexColor(0x2B4A78), size: r.size)) }
-            let shade = SKSpriteNode(color: NSColor(srgbRed: 0.02, green: 0.04, blue: 0.09, alpha: 0.72), size: CGSize(width: cw, height: 66))
+            } else { crop.addChild(SKSpriteNode(color: hexColor(0x4A2E18), size: r.size)) }
+            let shade = SKSpriteNode(color: Theme.glass, size: CGSize(width: cw, height: 66))
             shade.position = CGPoint(x: 0, y: -ch / 2 + 33); shade.zPosition = 2
             crop.addChild(shade)
             addChild(crop)
             let edge = SKShapeNode(rect: r, cornerRadius: 14)
             edge.position = c; edge.zPosition = 4; edge.fillColor = .clear
-            edge.strokeColor = i == selected ? .white : NSColor(white: 1, alpha: 0.2); edge.lineWidth = i == selected ? 4 : 1.5
+            edge.strokeColor = i == selected ? hexColor(Theme.amber) : NSColor(white: 1, alpha: 0.2); edge.lineWidth = i == selected ? 4 : 1.5
             addChild(edge)
-            text(e.name, 18, c.x - cw / 2 + 14, c.y - ch / 2 + 46, 0xFFFFFF)
-            text(e.id == nil ? e.place : e.facts, 12.5, c.x - cw / 2 + 14, c.y - ch / 2 + 20, 0xC9D6EE, bold: false)
-            if e.best > 0 { text("\(e.best)", 15, c.x + cw / 2 - 14, c.y - ch / 2 + 46, 0xFFE27A, .right) }
+            text(e.name, 18, c.x - cw / 2 + 14, c.y - ch / 2 + 46, 0xFFF1E0)
+            text(e.id == nil ? e.place : e.facts, 12.5, c.x - cw / 2 + 14, c.y - ch / 2 + 20, 0xE8D3BC, bold: false)
+            if e.best > 0 { text("\(e.best)", 15, c.x + cw / 2 - 14, c.y - ch / 2 + 46, 0xFFB347, .right) }
             if e.id == current { text("Here now", 13, c.x + cw / 2 - 14, c.y + ch / 2 - 18, 0x7CF29A, .right) }
         }
         if entries.indices.contains(selected) {
             let e = entries[selected]
-            text("SPACE to fly at \(e.id == nil ? "a new valley" : e.name)", 16, -S.width / 2 + 32, -S.height / 2 + 46, 0xFFE27A)
+            text("SPACE to fly at \(e.id == nil ? "a new valley" : e.name)", 16, -S.width / 2 + 32, -S.height / 2 + 46, 0xFFB347)
         }
-        text("Arrows or click to choose    V or Esc to leave", 13, S.width / 2 - 32, -S.height / 2 + 46, 0x9FB0D0, .right, bold: false)
-        text("Terrain, photos and buildings: © IGN, open data (Licence Ouverte 2.0)", 11, -S.width / 2 + 32, -S.height / 2 + 20, 0x7F8FAF, bold: false)
+        text("Arrows or click to choose    V or Esc to leave", 13, S.width / 2 - 32, -S.height / 2 + 46, 0xC9A98A, .right, bold: false)
+        text("Terrain, photos and buildings: © IGN, open data (Licence Ouverte 2.0)", 11, -S.width / 2 + 32, -S.height / 2 + 20, 0x9C8368, bold: false)
     }
 }

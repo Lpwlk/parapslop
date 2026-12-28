@@ -4,22 +4,24 @@ import simd
 /// Everything in one valley that is not the player.
 final class Scenery {
     let root = SCNNode()
-    private var flags: [(node: SCNNode, mat: SCNMaterial, gap: Int)] = []
     private let water = material()
     let ground: Ground
     let grass: (node: SCNNode, mat: SCNMaterial)
     private(set) var map: CGImage!
     let world: World
 
-    private var spirals: [SCNNode] = [], spiralMats: [SCNMaterial] = []
-    private var birds: [(node: SCNNode, l: SCNNode, r: SCNNode, t: Thermal, ph: Float, y: Float)] = []
+    private var dust: [(node: SCNNode, mat: SCNMaterial)] = [], fed: [(node: SCNNode, size: V3, off: V3)] = []
+    private var birds: [(node: SCNNode, l: SCNNode, r: SCNNode, t: Int, ph: Float, y: Float)] = []
+    private let streaks = Streaks()
+    /// Threads that show the air close to the pilot.
+    var showAir = true
     private var socks: [SCNNode] = []
     private var cabins: [(node: SCNNode, off: Float)] = []
     var riders: [(node: SCNNode, off: Float, line: [V3], side: V3, time: Float)] = []
-    var forests: [SCNMaterial] = []
+    let forest: Forest
     private var cable: [V3] = [], cableSide = V3()
     private var boats: [(node: SCNNode, r: Float, ph: Float)] = []
-    private var others: [(g: GliderNode, t: Thermal, y: Float, ph: Float)] = []
+    private var others: [(g: GliderNode, t: Int, y: Float, ph: Float)] = []
     private var rng: RNG
 
     static let props = material(gloss: 0.15, grain: 3.5)
@@ -40,7 +42,9 @@ final class Scenery {
         rng = RNG(w.seed ^ 77)
         ground = Ground(w)
         grass = Look.grassNode(w)
+        forest = Forest(w, ground)
         root.addChildNode(ground.root)
+        root.addChildNode(forest.root)
         let n = world.cells / 2
         if let m = w.real { map = m.thumbnail("photo.jpg", 1400) } else {
         var px = [UInt8](repeating: 255, count: n * n * 4)
@@ -59,39 +63,46 @@ final class Scenery {
         }
         if w.real == nil || w.real!.info.lake { buildWater() }
         plants()
-        if let m = w.real { town(m); lifts(m); woods(m) } else { village(); stream(); gondola() }
+        if let m = w.real { town(m); lifts(m); meadow(m) } else { village(); stream(); gondola() }
         buildLandingZone()
-        launchSite()
+        for i in 0..<max(w.starts.count, 1) { launchSite(w.starts.isEmpty ? nil : w.starts[i]) }
         ground.finish()
+        for m in forest.materials { m.setValue(Look.prop(ground.dataTex), forKey: "openT") }
         grass.mat.setValue(Look.prop(ground.dataTex), forKey: "dataT")
         grass.mat.setValue(Look.prop(ground.heightTex), forKey: "heightT")
         grass.mat.setValue(NSValue(scnVector3: SCNVector3(w.lz)), forKey: "target")
         root.addChildNode(grass.node)
-        for th in w.thermals { thermal(th) }
+        for i in w.thermals.indices { thermal(i) }
+        root.addChildNode(streaks.node)
         if w.real != nil {
             // Fair-weather cumulus over the whole massif, thinner towards the horizon
-            for _ in 0..<26 { cloud(V3(rng.f(-8500, 8500), w.cloudBase + rng.f(60, 420), rng.f(-8500, 8500)), rng.f(190, 420)) }
+            for _ in 0..<15 {
+                // In families, as they form over the same ridge
+                let c = V2(rng.f(-8500, 8500), rng.f(-8500, 8500)), big = rng.f(260, 640)
+                for k in 0..<3 { let a = rng.f(0, 6.28), d = k == 0 ? 0 : rng.f(0.9, 2.2) * big; cloud(V3(c.x + cos(a) * d, w.cloudBase + rng.f(60, 320), c.y + sin(a) * d), k == 0 ? big : big * rng.f(0.35, 0.7)) }
+            }
         } else {
             for _ in 0..<14 { cloud(V3(rng.f(-2300, 2300), rng.f(1250, 1500), rng.f(-2300, 2300)), rng.f(150, 290)) }
         }
         for (i, g) in w.gaps.enumerated() { gap(g, i) }
 
         // Other pilots share the sky
-        let looks: [([Int], Int, Int)] = [(GliderNode.Style.spectra, 0x2E8FD0, 0x1D2027), ([0xF4C430, 0xE8541F, 0x2A2F45], 0x333A4D, 0xF25F5C), ([0xEDEEF1, 0x2BB673, 0x1F3D34], 0xC23B3B, 0xFFFFFF)]
+        let looks: [([Int], Int, Int)] = [(Wing.spectra.colors, 0x2E8FD0, 0x1D2027), ([0xF4C430, 0xE8541F, 0x2A2F45], 0x333A4D, 0xF25F5C), ([0xEDEEF1, 0x2BB673, 0x1F3D34], 0xC23B3B, 0xFFFFFF)]
         for (i, l) in looks.enumerated() where i + 1 < w.thermals.count {
             var s = GliderNode.Style()
             s.colors = l.0; s.suit = l.1; s.helmet = l.2; s.pod = i == 1
             let g = GliderNode(s, detailed: false)
             root.addChildNode(g.root)
             let low = w.height(w.thermals[i + 1].c.x, w.thermals[i + 1].c.y)
-            others.append((g, w.thermals[i + 1], w.real == nil ? rng.f(520, 850) : rng.f(low + 250, max(low + 400, w.launch.y)), rng.f(0, 6)))
+            others.append((g, i + 1, w.real == nil ? rng.f(520, 850) : rng.f(low + 250, max(low + 400, w.launch.y)), rng.f(0, 6)))
         }
     }
 
     // MARK: Water
     private func buildWater() {
         let plane = SCNPlane(width: CGFloat(world.half * 4), height: CGFloat(world.half * 4))
-        water.shaderModifiers = [.surface: Look.water(world), .fragment: world.real == nil ? Look.sunHaze : Look.longHaze]
+        water.shaderModifiers = [.surface: Look.water(world), .fragment: Look.mirror(world)]
+        if let l = ground.relief, let f = ground.farPhoto { water.setValue(Look.prop(l), forKey: "landT"); water.setValue(Look.prop(f), forKey: "paintT") }
         water.setValue(Look.prop(Look.noise), forKey: "noiseT")
         water.setValue(Look.prop(Look.slopes), forKey: "slopeT")
         water.setValue(Look.prop(ground.heightTex), forKey: "heightT")
@@ -123,7 +134,6 @@ final class Scenery {
     private func plants() {
         var t = Tiles(), far = Tiles()
         t.size = 200; far.size = 200
-        let trunk = Mesh.rgb(0x6A4A32)
         var rocks = [Mesh](), farRocks = [Mesh]()
         for _ in 0..<5 {
             var m = Mesh()
@@ -134,77 +144,6 @@ final class Scenery {
             f.blob(V3(), V3(1, 0.7, 0.9), detail: 0, smooth: false) { Mesh.rgb(0x8D8A8C, 0.8 + 0.3 * max(0, $0.y)) }
             farRocks.append(f)
         }
-        func leafy(_ hex: Int) -> Mesh {
-            var m = Mesh()
-            m.tube(V3(0, -0.1, 0), V3(0, 0.45, 0), 0.03, trunk, sides: 6)
-            let c = Mesh.rgb(hex), a = rng.f(0, 9)
-            for _ in 0..<8 {
-                let g = rng.f(0, 6.28), d = rng.f(0, 0.2), r = rng.f(0.13, 0.23), at = V3(cos(g) * d, rng.f(0.42, 0.8), sin(g) * d)
-                m.blob(at, V3(r, r * 0.85, r) * 0.86, detail: 1, bump: { 1 + 0.16 * sin($0.x * 9 + a) * cos($0.y * 8 + $0.z * 7) }) { c * (0.28 + 0.3 * ($0.y * 0.5 + 0.5)) }
-                // Leaf sprays around each bough
-                for _ in 0..<60 {
-                    let dir = normalize(V3(rng.f(-1, 1), rng.f(-0.7, 1), rng.f(-1, 1))), q = at + dir * V3(r, r * 0.85, r) * rng.f(0.8, 1.12)
-                    let u = normalize(cross(dir, V3(rng.f(-1, 1), rng.f(-1, 1), rng.f(-1, 1)))) * rng.f(0.025, 0.05), v = normalize(cross(dir, u) + dir * rng.f(-0.6, 0.6)) * rng.f(0.03, 0.055)
-                    let col = c * (0.55 + 0.65 * (dir.y * 0.5 + 0.5) * (0.6 + at.y * 0.6)) * rng.f(0.75, 1.25), n = normalize(dir + V3(0, 0.4, 0))
-                    m.soft(q - u, q + v, q + u, n, n, n, col, col * 1.1, col)
-                    m.soft(q - u, q + u, q - v, n, n, n, col, col, col * 0.8)
-                }
-            }
-            return m
-        }
-        /// Spruce or larch, one unit tall: whorls of drooping branches, dark inside and lighter at the tips.
-        func conifer(_ hex: Int, _ sparse: Float) -> Mesh {
-            var m = Mesh()
-            let c = Mesh.rgb(hex)
-            m.loft([.init(c: V3(0, -0.06, 0), rx: 0.022, ry: 0.022), .init(c: V3(0, 0.95, 0), rx: 0.004, ry: 0.004)], sides: 6) { _, _ in trunk }
-            for k in 0..<11 {
-                let f = Float(k) / 11, y = 0.1 + f * 0.84, r = (0.235 - 0.205 * pow(f, 0.85)) * rng.f(0.88, 1.12), arms = max(5, 11 - k / 2), spin = rng.f(0, 6.28)
-                for i in 0..<arms {
-                    let a = spin + Float(i) / Float(arms) * 6.283 + rng.f(-0.12, 0.12), rr = r * rng.f(0.75, 1.15), half = 3.1 / Float(arms) * sparse
-                    let top = V3(0, y + 0.085 * (1 - f * 0.5), 0), tip = V3(cos(a) * rr, y - rr * 0.38, sin(a) * rr)
-                    func notch(_ s: Float) -> V3 { V3(cos(a + half * s) * rr * 0.52, y - rr * 0.02, sin(a + half * s) * rr * 0.52) }
-                    let l = notch(-1), q = notch(1), nr = normalize(V3(cos(a), 0.9, sin(a)))
-                    func nn(_ s: Float) -> V3 { normalize(V3(cos(a + s), 0.7, sin(a + s))) }
-                    let dark = c * (0.35 + 0.25 * f), lite = c * (1.05 + 0.45 * f) * rng.f(0.85, 1.15)
-                    m.soft(top, l, tip, V3(0, 1, 0), nn(-0.6), nr, dark, dark * 1.3, lite)
-                    m.soft(top, tip, q, V3(0, 1, 0), nr, nn(0.6), dark, lite, dark * 1.3)
-                }
-            }
-            return m
-        }
-        // The same trees with few triangles, for the distance (and its shadows)
-        func farLeafy(_ hex: Int) -> Mesh {
-            var m = Mesh()
-            m.blob(V3(0, 0.6, 0), V3(0.36, 0.36, 0.36), detail: 0) { Mesh.rgb(hex) * (0.6 + 0.4 * $0.y) }
-            return m
-        }
-        func farConifer(_ hex: Int) -> Mesh {
-            var m = Mesh()
-            for k in 0..<3 { let f = Float(k) / 3; m.cone(V3(0, 0.06 + f * 0.62, 0), 0.215 * (1 - f * 0.75), 0.46 - f * 0.12, 5, Mesh.rgb(hex) * (0.6 + 0.45 * f), spin: Float(k)) }
-            return m
-        }
-        let leafHex = [0x5E8E3C, 0x6E9E42, 0x4C7C3A, 0x86A84A, 0xC98F35], spruceHex = [0x2F6238, 0x38703C, 0x295639, 0x446F3A], larchHex = [0xC29A38, 0x9BA545]
-        let farLeaves = leafHex.map(farLeafy), farSpruce = spruceHex.map(farConifer), farLarch = larchHex.map(farConifer)
-        var trees = Tiles(), farTrees = Tiles()
-        trees.size = 200; farTrees.size = 200
-        let leaves = leafHex.map(leafy)
-        let spruce = spruceHex.map { conifer($0, 1) }, larch = larchHex.map { conifer($0, 0.75) }
-        for tr in world.trees {
-            let yaw = rng.f(0, 6), near: Mesh, far: Mesh, scale: Float
-            if tr.pos.y < 60, rng.f(0, 1) < 0.22 {
-                let k = Int(rng.f(0, 4.12))
-                near = leaves[k]; far = farLeaves[k]; scale = tr.h * 0.95
-            } else if tr.pos.y > 90, rng.f(0, 1) < 0.35 {
-                let k = Int(rng.f(0, 1.99))
-                near = larch[k]; far = farLarch[k]; scale = tr.h * 1.05
-            } else {
-                let k = Int(rng.f(0, 3.99))
-                near = spruce[k]; far = farSpruce[k]; scale = tr.h * 1.05
-            }
-            trees[tr.pos].add(near, at: tr.pos, yaw: yaw, scale: scale)
-            farTrees[tr.pos].add(far, at: tr.pos, yaw: yaw, scale: scale)
-        }
-        trees.attach(to: root, material(grain: 2.2), far: farTrees, beyond: 280)
         if world.real != nil { return }
         // Boulders on the slopes, bushes and flowers in the meadows
         for _ in 0..<4200 {
@@ -418,12 +357,13 @@ final class Scenery {
         root.addChildNode(sock)
         socks.append(sock)
     }
-    private func launchSite() {
-        let f = V3(sin(world.launchHeading), 0, -cos(world.launchHeading)), r = V3(-f.z, 0, f.x), o = V3(world.launch.x, 0, world.launch.z)
+    private func launchSite(_ s: World.Start?) {
+        let heading = s?.heading ?? world.launchHeading, at = s?.at ?? world.launch
+        let f = V3(sin(heading), 0, -cos(heading)), r = V3(-f.z, 0, f.x), o = V3(at.x, 0, at.z)
         func g(_ a: Float, _ b: Float) -> V3 { let q = o + f * a + r * b; return V3(q.x, world.height(q.x, q.z), q.z) }
         windsock(g(-8, 26))
         var m = Mesh()
-        if world.real == nil { m.add(chalet(0x7B4A2C, 0x55606E), at: g(-34, -26), yaw: -world.launchHeading + 0.4, scale: 0.8) }
+        if world.real == nil { m.add(chalet(0x7B4A2C, 0x55606E), at: g(-34, -26), yaw: -heading + 0.4, scale: 0.8) }
         // Wings laid out on the ground, waiting their turn
         for (k, hex) in [0xF5A524, 0x22A06B, 0xE5484D].enumerated() {
             let c = g(-9 - Float(k) * 3, [-21, 17, 30][k]), a = Mesh.rgb(hex), b = Mesh.rgb(0xFFFFFF)
@@ -435,7 +375,7 @@ final class Scenery {
                 if let z = prev { m.quad(z.0, A, B, z.1, i / 3 % 2 == 0 ? a : b, from: c - V3(0, 50, 0)) }
                 prev = (A, B)
             }
-            m.add(person(hex), at: g(-1 - Float(k) * 3, [-20, 18, 31][k]), yaw: -world.launchHeading, scale: 1.2)
+            m.add(person(hex), at: g(-1 - Float(k) * 3, [-20, 18, 31][k]), yaw: -heading, scale: 1.2)
         }
         root.addChildNode(m.node(Scenery.props))
     }
@@ -512,31 +452,34 @@ final class Scenery {
     }
 
     // MARK: Sky
-    private func thermal(_ th: Thermal) {
-        let g = world.ground(V3(th.c.x, 0, th.c.y)), top = world.cloudBase - g - 10
-        var s = Mesh()
-        for h in 0..<3 {
-            let steps = max(150, Int(top / 8)), wound = 17 * max(1, top / 1000)
-            func pt(_ k: Int, _ off: Float) -> V3 {
-                let u = Float(k) / Float(steps), a = u * wound + Float(h) * 2.094, rr = th.radius * (0.42 + 0.22 * u)
-                return V3(cos(a) * rr, 15 + u * (top - 15) + off, sin(a) * rr)
-            }
-            for k in 0..<steps {
-                let u = Float(k) / Float(steps), al = 0.32 * smooth(0, 0.12, u) * (1 - smooth(0.8, 1, u)), wd: Float = 5
-                s.tri(pt(k, 0), pt(k + 1, 0), pt(k + 1, wd), V3(1, 1, 1), from: V3(), alpha: al)
-                s.tri(pt(k, 0), pt(k + 1, wd), pt(k, wd), V3(1, 1, 1), from: V3(), alpha: al)
-            }
+    /// Dust and leaves whirling where a thermal leaves the ground, circling birds, and the cloud it feeds. All of them follow the
+    /// thermal as the air model moves it; nothing here is fixed in place.
+    private func thermal(_ index: Int) {
+        let th = world.thermals[index], g = world.ground(V3(th.c.x, 0, th.c.y))
+        var bits = Mesh()
+        for k in 0..<70 {
+            let leaf = k % 3 == 0, col = leaf ? Mesh.rgb([0xB8792E, 0x8F9A3C, 0xC98F35][k / 3 % 3]) : Mesh.rgb(0xC9B79A), s: Float = leaf ? 0.22 : 0.12
+            let q = V3(Float(k), 0, 0), u = V3(s, 0.02, 0), v = V3(0.03, s * 0.8, s * 0.4)
+            for (a, b, c) in [(-u - v, u - v, u + v), (-u - v, u + v, -u + v)] { for p in [a, b, c] { bits.p.append(q); bits.n.append(p); bits.c.append(SIMD4(col, 1)); bits.uv.append(V2(rng.f(0, 1), Float(k) / 70)) } }
         }
-        let sm = material(unlit: true)
-        sm.shaderModifiers = [.fragment: "#pragma transparent\n#pragma body\n_output.color *= mix(0.22, 1.0, smoothstep(40.0, 260.0, length(_surface.position))) * (1.0 - 0.94 * smoothstep(\(world.real == nil ? 3000 : 700).0, \(world.real == nil ? 6000 : 2200).0, length(_surface.position)));"]
-        sm.writesToDepthBuffer = false
-        sm.blendMode = .alpha
-        sm.transparencyMode = .aOne
-        let sn = s.node(sm, shadow: false)
-        sn.simdPosition = V3(th.c.x, g, th.c.y)
-        sn.renderingOrder = 10
-        root.addChildNode(sn)
-        spirals.append(sn); spiralMats.append(sm)
+        let bm = material(unlit: true)
+        bm.shaderModifiers = [.geometry: """
+        #pragma arguments
+        float power;
+        float clock;
+        #pragma body
+        float k = _geometry.position.x, r1 = fract(sin(k * 12.9898) * 43758.5453), r2 = fract(sin(k * 78.233) * 12543.123);
+        float life = fract(clock * (0.05 + 0.05 * r1) + r2), hgt = life * life * 42.0 * (0.4 + r1), a = r2 * 6.283 + clock * (1.9 - life) + hgt * 0.10, rr = 2.0 + 9.0 * r1 + hgt * 0.35;
+        float sp = clock * (3.0 + 4.0 * r1) + k; float3 o = _geometry.normal; o = float3(o.x * cos(sp) - o.z * sin(sp), o.y, o.x * sin(sp) + o.z * cos(sp));
+        float show = power * smoothstep(0.0, 0.06, life) * (1.0 - smoothstep(0.75, 1.0, life));
+        _geometry.position.xyz = float3(cos(a) * rr, 0.4 + hgt, sin(a) * rr) + o * show;
+        _geometry.normal = float3(0.0, 1.0, 0.0);
+        """]
+        let bn = bits.node(bm, shadow: false)
+        bn.geometry!.boundingBox = (SCNVector3(-30, -2, -30), SCNVector3(30, 70, 30))
+        bn.simdPosition = V3(th.c.x, g, th.c.y)
+        root.addChildNode(bn)
+        dust.append((bn, bm))
 
         for _ in 0..<3 {
             let b = SCNNode(), dark = Mesh.rgb(0x3A2E28), pale = Mesh.rgb(0x8A6F55)
@@ -557,15 +500,16 @@ final class Scenery {
             let l = wing(-1), r = wing(1)
             b.addChildNode(l); b.addChildNode(r)
             root.addChildNode(b)
-            birds.append((b, l, r, th, rng.f(0, 6.28), world.real == nil ? rng.f(300, 850) : g + rng.f(120, 700)))
+            birds.append((b, l, r, index, rng.f(0, 6.28), world.real == nil ? rng.f(300, 850) : g + rng.f(120, 700)))
         }
-        cloud(V3(th.c.x, world.cloudBase + 30, th.c.y), th.radius * 1.25)
+        let cl = cloud(V3(th.c.x, world.cloudBase + 30, th.c.y), th.radius * 1.25)
+        fed.append((cl, cl.simdScale, cl.simdPosition - V3(th.c.x, 0, th.c.y)))
     }
 
     private static let cloudMat: SCNMaterial = {
         let m = material(unlit: true)
         m.shaderModifiers = [.fragment: Look.cloud]
-        m.setValue(Look.prop(Look.random), forKey: "rnd")
+        m.setValue(Look.prop(Volume.noise), forKey: "billowT")
         m.isDoubleSided = false
         m.cullMode = .front                 // drawn from the far side, so flying inside works
         m.blendMode = .alpha
@@ -580,7 +524,8 @@ final class Scenery {
         s.materials = [cloudMat]
         return s
     }()
-    private func cloud(_ at: V3, _ r: Float) {
+    @discardableResult
+    private func cloud(_ at: V3, _ r: Float) -> SCNNode {
         let n = SCNNode(geometry: Scenery.cloudShape)
         n.simdPosition = at + V3(0, r * 0.4, 0)
         n.simdScale = V3(r * rng.f(1.1, 1.6), r * rng.f(0.75, 1.0), r * rng.f(1.0, 1.4))
@@ -588,6 +533,13 @@ final class Scenery {
         n.castsShadow = false
         n.renderingOrder = 5
         root.addChildNode(n)
+        puffs.append(n)
+        return n
+    }
+    private var puffs: [SCNNode] = []
+    /// Every cloud in the sky, for the shadows.
+    var clouds: [Volume.Cloud] {
+        puffs.filter { !$0.isHidden }.map { n in let p = n.simdPosition, s = n.simdScale, q = n.simdOrientation; return Volume.Cloud(place: SIMD4(p, 2 * atan2(q.imag.y, q.real)), size: SIMD4(s, 0)) }
     }
 
     /// Smooth 3D noise, 0 to 1.
@@ -605,99 +557,112 @@ final class Scenery {
         func x(_ y: Float, _ z: Float) -> Float { lerp(h(0, y, z), h(1, y, z), t.x) }
         return lerp(lerp(x(0, 0), x(1, 0), t.y), lerp(x(0, 1), x(1, 1), t.y), t.z)
     }
-    /// Weathered rock around a centre line: buttresses and gullies, broken ledges, a skirt of rubble.
-    /// Inflated race pylons, like the ones at air races: tapered fabric, bright bands, a soft base ring and guy lines.
-    private func pylon(_ p: [(c: V3, r: Float)], gold: Bool, _ cap: SCNMaterial, _ index: Int) {
-        let foot = p[0].c, H = p[1].c.y - foot.y, r0 = p[0].r, r1 = p[1].r, node = SCNNode()
-        let white = Mesh.rgb(0xF3F4F6), band = Mesh.rgb(gold ? 0xE9A712 : 0xDB1F66), deep = Mesh.rgb(gold ? 0x2A2C33 : 0x27445F)
-        var m = Mesh(), top = Mesh()
-        let rows = 72, cap0: Float = 0.90
-        func radius(_ v: Float) -> Float { lerp(r0, r1, pow(v, 0.85)) }
-        m.sheet(rows: rows, cols: 32) { v, a in
-            // Twelve sewn panels that bulge between their seams, pulled in at each horizontal joint
-            let y = v * cap0, seam = pow(abs(sin(a * 6)), 0.5), joint = pow(abs(sin(y * 9 * .pi)), 0.25), q = radius(y) * (0.93 + 0.05 * seam + 0.03 * joint)
-            let stripe = Int(y * 9), col = stripe == 1 || stripe == 5 ? deep : stripe == 2 || stripe == 3 || stripe == 6 ? band : white
-            return (V3(cos(a) * q, y * H, sin(a) * q), col * (0.86 + 0.14 * seam))
+    /// A slim mast with a tall orange flag on the outer side, so the opening stays clear and the pair reads as a gate from far away.
+    private func flag(_ p: [(c: V3, r: Float)], _ g: Gap, _ cloth: SCNMaterial, _ index: Int) {
+        let foot = p[0].c, H = p[1].c.y - foot.y, node = SCNNode(), wide = Scenery.flagWidth(g)
+        let away = V2(foot.x - g.pos.x, foot.z - g.pos.z), s: Float = dot(away, g.across) > 0 ? 1 : -1, o = V3(g.across.x, 0, g.across.y) * s
+        var mast = Mesh(), sail = Mesh()
+        let dark = Mesh.rgb(0x2A2420), cream = Mesh.rgb(0xFFF1E0)
+        mast.tube(V3(), V3(0, H, 0), 0.26, cream, sides: 10)
+        mast.tube(V3(), V3(0, 2.2, 0), 0.62, dark, sides: 12)
+        mast.tube(V3(0, H - 0.1, 0), V3(0, H + 0.5, 0), 0.36, dark, sides: 10)
+        // Cut on a slant at the bottom and rounded at the top corner
+        let low = max(H * 0.26, 5), cols = 10, rows = 22
+        func at(_ i: Int, _ j: Int) -> V3 {
+            let u = Float(i) / Float(cols), v = Float(j) / Float(rows), top = H - 0.4 - 2.6 * pow(u, 5), bottom = low + u * wide * 0.55
+            return o * (0.26 + u * wide) + V3(0, lerp(bottom, top, v), 0)
         }
-        top.sheet(rows: 12, cols: 32) { v, a in
-            let y = lerp(cap0, 1, v), q = radius(y) * sqrt(max(0.0001, 1 - pow(v, 4))) * (0.95 + 0.05 * pow(abs(sin(a * 6)), 0.5))
-            return (V3(cos(a) * q, y * H, sin(a) * q), V3(1, 1, 1))
-        }
-        for k in 0..<18 {
-            let a = Float(k) / 18 * 2 * .pi, b = Float(k + 1) / 18 * 2 * .pi, q = r0 * 1.12
-            m.tube(V3(cos(a) * q, 1.05, sin(a) * q), V3(cos(b) * q, 1.05, sin(b) * q), 0.42, deep, sides: 10)
-        }
-        for k in 0..<4 {
-            let a = Float(k) * .pi / 2 + 0.6, far = V2(foot.x, foot.z) + V2(cos(a), sin(a)) * (r0 + 6), g = world.height(far.x, far.y) - foot.y
-            m.tube(V3(cos(a) * radius(0.4), 0.4 * H, sin(a) * radius(0.4)), V3(cos(a) * (r0 + 6), g, sin(a) * (r0 + 6)), 0.035, Mesh.rgb(0xDDDDDD), sides: 4)
-        }
-        let cloth = material(gloss: 0.35, grain: 0.25, relief: 0.5)
-        node.addChildNode(m.node(cloth)); node.addChildNode(top.node(cap))
+        let n = V3(g.dir.x, 0, g.dir.y)
+        for i in 0..<cols { for j in 0..<rows {
+            // A pale hem down the free edge, the rest in one strong colour
+            let c = i == cols - 1 ? V3(1, 1, 1) : V3(repeating: 0.80 - 0.05 * Float(j % 2))
+            let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]
+            for k in [0, 1, 2, 0, 2, 3] { sail.p.append(q[k]); sail.n.append(n); sail.c.append(SIMD4(c, 1)) }
+        } }
+        node.addChildNode(mast.node(material(gloss: 0.3))); node.addChildNode(sail.node(cloth))
         node.simdPosition = foot
         root.addChildNode(node)
         pylons.append((node, index, nil))
     }
+    private static func flagWidth(_ g: Gap) -> Float { clamp((g.hi - g.lo) * 0.15, 4.5, 7) }
+    /// Ripples run out from the mast; the free edge moves most.
+    private static let ripple = """
+    #pragma arguments
+    float3 across;
+    float wide;
+    #pragma body
+    float k = clamp(abs(dot(_geometry.position.xz, across.xz)) / wide, 0.0, 1.0), w = k * 5.0 - scn_frame.time * 4.0 + _geometry.position.y * 0.22 + across.x * 9.0;
+    _geometry.position.xz += float2(-across.z, across.x) * sin(w) * k * 0.55;
+    _geometry.normal = normalize(_geometry.normal + across * cos(w) * 0.55 * k);
+    """
     private var pylons: [(node: SCNNode, gap: Int, fell: Float?)] = []
     func topple(_ i: Int, _ t: Float) { for k in pylons.indices where pylons[k].gap == i { pylons[k].fell = t } }
 
     private func gap(_ g: Gap, _ index: Int) {
-        var m = Mesh()
-        let steel = Mesh.rgb(0x8E959E)
         let mat = material(hexColor(0xFFFFFF), gloss: 0.1)
-        for p in g.paths { pylon(p, gold: g.gold, mat, index) }
-        if g.flags.isEmpty { caps.append((mat, index)) }
-        for f in g.flags {
-            m.tube(f - V3(0, 2, 0), f + V3(0, 7, 0), 0.13, steel, sides: 6)
-            // A long pennant with a ripple in it
-            var c = Mesh()
-            func edge(_ k: Int, _ s: Float) -> V3 { let u = Float(k) / 12; return V3(u * 8, 5.6 + s * 1.3 * (1 - u * 0.75) - u * u * 0.8, sin(u * 9) * 0.45 * u) }
-            for k in 0..<12 { c.quad(edge(k, -1), edge(k + 1, -1), edge(k + 1, 1), edge(k, 1), V3(1, 1, 1), from: V3(4, 5, -30)) }
-            let n = c.node(mat)
-            n.simdPosition = f
-            root.addChildNode(n)
-            flags.append((n, mat, index))
-        }
-        root.addChildNode(m.node(Scenery.props))
-        paint(mat, g.gold ? 0xFFC21A : 0xFF5A1F)
+        mat.isDoubleSided = true
+        mat.shaderModifiers = [.geometry: Scenery.ripple, .fragment: Look.hazeAlone]
+        Look.follow(mat)
+        mat.setValue(NSValue(scnVector3: SCNVector3(V3(g.across.x, 0, g.across.y))), forKey: "across")
+        mat.setValue(NSNumber(value: Scenery.flagWidth(g)), forKey: "wide")
+        for p in g.paths { flag(p, g, mat, index) }
+        caps.append((mat, index))
+        paint(mat, Scenery.colour(g))
     }
-    private func paint(_ m: SCNMaterial, _ c: Int) { m.diffuse.contents = hexColor(c); m.emission.contents = hexColor(c); m.emission.intensity = 0.35 }
+    private static func colour(_ g: Gap) -> Int { g.gold ? 0xFFC21A : 0xFF6208 }
+    private func paint(_ m: SCNMaterial, _ c: Int) { m.diffuse.contents = hexColor(c); m.emission.contents = hexColor(c); m.emission.intensity = 0.45 }
     /// Flags turn green once their gap has been flown.
     private var caps: [(mat: SCNMaterial, gap: Int)] = []
-    func gapDone(_ i: Int) { for m in flags.map({ ($0.mat, $0.gap) }) + caps.map({ ($0.mat, $0.gap) }) where m.1 == i { paint(m.0, 0x35C46A) } }
+    func gapDone(_ i: Int) { for m in caps where m.gap == i { paint(m.mat, 0x35C46A) } }
     func resetGaps() {
-        for m in flags.map({ ($0.mat, $0.gap) }) + caps.map({ ($0.mat, $0.gap) }) { paint(m.0, world.gaps[m.1].gold ? 0xFFC21A : 0xFF5A1F) }
+        for m in caps { paint(m.mat, Scenery.colour(world.gaps[m.gap])) }
         for k in pylons.indices { pylons[k].fell = nil; pylons[k].node.simdScale = V3(1, 1, 1); pylons[k].node.simdOrientation = simd_quatf(angle: 0, axis: V3(0, 1, 0)) }
     }
 
-    func update(_ t: Float, thermal: Float, eye: V3) {
-        grass.node.isHidden = eye.y - world.ground(eye) > 90
-        for f in forests { f.setValue(NSValue(scnVector3: SCNVector3(eye)), forKey: "eye") }
+    private var meadows = true
+    func apply(_ s: Settings) {
+        showAir = s.air
+        forest.reach = s.treeReach
+        meadows = s.blades > 0
+        // The blades are in random order, so any number of them covers the ground evenly
+        if meadows { grass.node.geometry?.elements.first?.primitiveRange = NSRange(location: 0, length: s.blades) }
+    }
+
+    func update(_ t: Float, _ dt: Float, _ f: Flight, eye: V3, flying: Bool) {
+        grass.node.isHidden = !meadows || eye.y - world.ground(eye) > 90
+        forest.update(eye)
         grass.mat.setValue(NSValue(scnVector3: SCNVector3(eye)), forKey: "eye")
-        let wa = atan2(world.wind.x, world.wind.y)
+        streaks.update(f, dt, shown: showAir && flying && f.phase == .air)
+        let air = world.air!, breeze = air.sample(V3(world.lz.x, world.lz.y + 8, world.lz.z), f.time, f.share).steady, wa = atan2(breeze.x, breeze.z)
         for s in socks { s.simdOrientation = simd_quatf(angle: wa + sin(t * 1.7) * 0.15, axis: V3(0, 1, 0)) * simd_quatf(angle: 0.2 + sin(t * 2.3) * 0.08, axis: V3(1, 0, 0)) }
-        for (i, s) in spirals.enumerated() {
-            s.simdOrientation = simd_quatf(angle: t * 0.9 + Float(i), axis: V3(0, 1, 0))
-            spiralMats[i].transparency = CGFloat(thermal)
-            s.isHidden = thermal < 0.02
+        for i in dust.indices {
+            let y = dust[i].node.simdPosition.y, near = distance_squared(dust[i].node.simdPosition, eye) < 1_000_000, p = near ? air.core(i, at: y + 70, f.time, f.share).power : 0
+            dust[i].node.isHidden = p < 0.05
+            if p >= 0.05 { dust[i].mat.setValue(NSNumber(value: min(p * 1.6, 1.2)), forKey: "power"); dust[i].mat.setValue(NSNumber(value: t), forKey: "clock") }
+            // The cloud swells while it is fed, and frays when the thermal dies
+            let a = air.age(i, f.time), grown = smooth(0.18, 0.5, a) * (1 - smooth(0.80, 0.99, a)) * smooth(0.05, 0.4, air.heat(Air.hour(f.share)))
+            let top = air.base(Air.hour(f.share)), c = air.core(i, at: top - 40, f.time, f.share).c
+            fed[i].node.isHidden = grown < 0.05
+            fed[i].node.simdScale = fed[i].size * V3(0.35 + 0.65 * grown, max(grown, 0.05), 0.35 + 0.65 * grown)
+            fed[i].node.simdPosition = V3(c.x, top - world.cloudBase, c.y) + fed[i].off
         }
         for b in birds {
-            let a = t * 0.35 + b.ph, r = b.t.radius * 0.5
-            b.node.simdPosition = V3(b.t.c.x + cos(a) * r, max(b.y, world.height(b.t.c.x, b.t.c.y) + 90) + sin(t * 0.3 + b.ph) * 20, b.t.c.y + sin(a) * r)
+            let y = max(b.y, world.height(world.thermals[b.t].c.x, world.thermals[b.t].c.y) + 90), k = air.core(b.t, at: y, f.time, f.share)
+            let a = t * 0.35 + b.ph, r = k.radius * 0.5
+            b.node.isHidden = k.power < 0.12
+            b.node.simdPosition = V3(k.c.x + cos(a) * r, y + sin(t * 0.3 + b.ph) * 20, k.c.y + sin(a) * r)
             b.node.simdOrientation = simd_quatf(angle: .pi - a, axis: V3(0, 1, 0)) * simd_quatf(angle: -0.3, axis: V3(0, 0, 1))
             let flap = 0.2 + 0.45 * sin(t * 7 + b.ph * 3) * max(0, sin(t * 0.8 + b.ph))
             b.l.eulerAngles.z = CGFloat(-flap); b.r.eulerAngles.z = CGFloat(flap)
         }
-        for (i, f) in flags.enumerated() {
-            f.node.simdOrientation = simd_quatf(angle: wa - .pi / 2 + sin(t * 1.9 + Float(i)) * 0.18, axis: V3(0, 1, 0))
-        }
-        // Pylons lean in the wind; one that was hit folds down and lets its air out.
+        // Masts sway in the wind; one that was hit falls over.
         for (k, p) in pylons.enumerated() {
             let sway = 0.012 * sin(t * 1.3 + Float(k) * 2) + 0.006 * sin(t * 3.1 + Float(k)), dir = normalize(V3(world.wind.y, 0, -world.wind.x) + V3(0.001, 0, 0))
             let d = p.fell.map { clamp((t - $0) / 1.6, 0, 1) } ?? 0
             p.node.simdOrientation = simd_quatf(angle: sway + 1.25 * d * d, axis: dir)
             p.node.simdScale = V3(1 + 0.25 * d, 1 - 0.35 * d, 1 - 0.55 * d)
         }
-        for o in others { o.g.circle(V3(o.t.c.x, o.y + sin(t * 0.13 + o.ph) * 35, o.t.c.y), o.t.radius * 0.75, t * 10 / (o.t.radius * 0.75) + o.ph) }
+        for o in others { let r = world.thermals[o.t].radius * 0.75, k = air.core(o.t, at: o.y, f.time, f.share); o.g.circle(V3(k.c.x, o.y + sin(t * 0.13 + o.ph) * 35, k.c.y), r, t * 10 / r + o.ph) }
         for b in boats {
             let a = t * 2.5 / b.r + b.ph
             b.node.simdPosition = V3(world.lake.x + cos(a) * b.r, 0.1 + 0.12 * sin(t * 1.4 + b.ph), world.lake.y + sin(a) * b.r)

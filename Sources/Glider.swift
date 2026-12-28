@@ -1,19 +1,21 @@
 import SceneKit
+import Metal
 import simd
 
 /// Wing, lines and pilot. Origin is the pilot's seat; the wing hangs above and -z is forward.
 final class GliderNode {
     struct Style {
         /// Main cloth, front band and winglets, band ends. The default is the ADVANCE PI ULS in "white".
-        var colors = [0xEDEEF1, 0xDB1F66, 0x27445F]
-        static let spectra = [0x12998A, 0x27445F, 0xEDEEF1]            // its second factory colourway
+        var colors = [0xE6E7EA, 0xDB1F66, 0x27445F]
+        var wing = Wing.white
+        var spectra: Bool { wing == .spectra }
         var suit = 0x1F5FCB, helmet = 0x1C1E24
-        var comp = false, pod = false, bottles = 0, reserve = false
+        var comp = false, mini = false, pod = false, bottles = 0, reserve = false
         init() {}
         init(_ p: Perks) {
             comp = p.has("w4"); pod = p.has("g1"); bottles = p.maxBoosts; reserve = p.has("p4")
-            if comp { colors = [0x1B1F3B, 0xFF2E63, 0x00C2B8] }
-            else if p.has("w3") { colors = Style.spectra }
+            mini = p.mini; wing = p.wing; colors = wing.colors; suit = wing.suit
+            if wing.pattern != 0 { comp = false }                              // the race wing is a longer PI, in the colours you chose
         }
     }
 
@@ -25,11 +27,11 @@ final class GliderNode {
     private var cloth: [SCNMaterial] { [fabric, trim, lineMat] }
 
     // Real dimensions of a PI ULS 22 (flat span 10.06 m, projected 8.26 m, chord 2.77 m), in the pilot's 1.25x scale.
-    private static let scale: Float = 1.25, crown: Float = 7.7
+    private static let scale: Float = 1.25
     private struct Plan {
-        var span: Float = 10.06, chord: Float = 2.77, arc: Float = 1.07, cells = 38, taper: Float = 0.6
+        var span: Float = 10.06, chord: Float = 2.77, arc: Float = 1.07, cells = 38, taper: Float = 0.6, crown: Float = 7.7
         var radius: Float { span / 2 / arc * GliderNode.scale }
-        var hub: Float { GliderNode.crown - radius }             // height of the arc's centre above the pilot
+        var hub: Float { crown - radius }             // height of the arc's centre above the pilot
     }
     private var arms: [(upper: SCNNode, fore: SCNNode, hand: SCNNode)] = []
     /// The risers of one side, sewn like the real ones: one short trunk splits into a front branch (A and the outer A)
@@ -40,6 +42,8 @@ final class GliderNode {
         init(_ s: Float) { side = s; hook = V3(0.25 * s, 0.57, -0.05) }
     }
     private var risers: [RiserSet] = []
+    /// How much shorter and narrower the line set is than the big wing's.
+    private var small: Float = 1
     private var legs: [(thigh: SCNNode, shin: SCNNode, ankle: SCNNode)] = [], speedBar = SCNNode(), stand: Float = 0
     private let podNode = SCNNode()
     /// Middle of the attachment points that A, outer A, B and C pull on, for the right side.
@@ -86,6 +90,10 @@ final class GliderNode {
     float wind;
     float fold;
     float stall;
+    float tuckL;
+    float tuckR;
+    float nerveL;
+    float nerveR;
     """
     /// Moves a point P of the wing, at w = (span -1...1, chord 0...1), for brakes, bar, weight shift, load, collapse and stall.
     private static let flex = """
@@ -115,7 +123,13 @@ final class GliderNode {
     P.xy -= rad * stall * CHORD * (0.16 * sin(v * 3.14159) + 0.10 * v);
     P.z += stall * CHORD * (0.32 - 0.95 * au * au);
     P.x *= 1.0 - (0.30 * stall + 0.16 * fold) * au;
-    float limp = max(stall, fold * 0.7);
+    // One side folded: from half way out, the tip hangs down and back, and flutters.
+    float tk = w.x < 0.0 ? tuckL : tuckR, tq = tk * smoothstep(1.0 - 0.62 * tk, 1.0, au);
+    P.xy -= rad * CHORD * tq * (0.62 + 0.25 * v); P.x *= 1.0 - 0.30 * tq; P.z += CHORD * tq * (0.55 - 0.35 * v);
+    // Before a side folds its leading edge goes soft: the tip dents and shivers.
+    float nerve = w.x < 0.0 ? nerveL : nerveR, dent = nerve * smoothstep(0.35, 1.0, au) * (1.0 - smoothstep(0.0, 0.42, v));
+    P.xy -= rad * CHORD * dent * (0.055 + 0.030 * sin(tm * 21.0 + w.x * 40.0));
+    float limp = max(max(stall, fold * 0.7), tq * 0.8);
     float crease = sin(w.x * 31.0 + tm * 11.0) * 0.5 + sin(w.x * 13.0 - tm * 17.0 + v * 5.0) + sin(w.x * 57.0 + v * 9.0 - tm * 8.0) * 0.4;
     P.xy += rad * limp * crease * 0.13 * (0.35 + 0.65 * v);
     // Loaded cloth never sits still.
@@ -148,47 +162,50 @@ final class GliderNode {
     private static func rgb(_ hex: Int) -> String { let c = Mesh.rgb(hex); return "float3(\(c.x), \(c.y), \(c.z))" }
     /// Lines. Each vertex knows the point of the wing it hangs from and how far up it is (f), so every fork moves with the
     /// cloth above it. Drawn as ribbons that face the camera: never thinner than a pixel, fading out instead of flickering.
-    /// Colour code: A pinkish red, B orange, C red, pale upper cascades and brakes.
+    /// Colour code: A muted red, B blue, C magenta, greyer upper cascades, pale brakes.
     private static let rigging = """
-    \(flexArgs)
-    float4x4 endsL0;
-    float4x4 endsL1;
-    float4x4 endsR0;
-    float4x4 endsR1;
+    #pragma arguments
+    texture2d<float, access::sample> rigT;
     \(Look.lightArgs)
     #pragma varyings
     float4 rope;
     #pragma body
+    // Everything that moves comes in one small texture: texels 0-13 are the ends, 14-16 the hands and the state of the cloth
+    float4 knob0 = rigT.read(uint2(14, 0)), knob1 = rigT.read(uint2(15, 0)), knob2 = rigT.read(uint2(16, 0));
+    float brakeL = knob0.x, brakeR = knob0.y, flap = knob0.z, bar = knob0.w, lean = knob1.x, load = knob1.y, slack = knob1.z, wind = knob1.w, fold = knob2.x, stall = knob2.y, tuckL = knob2.z, tuckR = knob2.w;
+    float nerveL = rigT.read(uint2(17, 0)).z, nerveR = rigT.read(uint2(17, 0)).w;
     float4 info = _geometry.color;                                       // span, chord, f, row
     float2 w = info.xy * float2(2.0, 1.0) - float2(1.0, 0.0);
     float f = info.z; int row = int(info.w * 10.0 + 0.5);
     float3 P = _geometry.position.xyz / max(f, 0.001);
     \(flex)
-    int slot = min(row, 4);
-    float3 top = w.x < 0.0 ? (slot < 4 ? endsL0[slot].xyz : endsL1[0].xyz) : (slot < 4 ? endsR0[slot].xyz : endsR1[0].xyz);
+    // Per side: ends of the A, outer A, B and C risers, then brake fork, ring and hand
+    int side = w.x < 0.0 ? 0 : 7;
+    float3 top = rigT.read(uint2(side + min(row, 4), 0)).xyz;
     float3 Q = f < 0.002 ? top : mix(top, P, f), along = _geometry.normal;
     if (row > 4) {                                                       // 5: ring to fork, 6: hand to ring
-        float3 a = w.x < 0.0 ? endsL1[row - 4].xyz : endsR1[row - 4].xyz, z = w.x < 0.0 ? endsL1[row - 5].xyz : endsR1[row - 5].xyz;
+        float3 a = rigT.read(uint2(side + row, 0)).xyz, z = rigT.read(uint2(side + row - 1, 0)).xyz;
         Q = mix(a, z, f); along = z - a;
     }
     float2 rib = _geometry.texcoords[0];                                 // edge of the ribbon, height within its own piece
     float belly = sin(fract(rib.y) * 3.14159);
+    slack = max(slack, w.x < 0.0 ? rigT.read(uint2(17, 0)).x : rigT.read(uint2(17, 0)).y);
     Q.z += belly * (wind * 0.004 + slack * 0.20);
     Q.x += belly * sign(w.x) * slack * 0.10 * sin(scn_frame.time * 5.0 + w.x * 9.0);
     // Turn the ribbon to the camera
     float3 vp = (scn_node.modelViewTransform * float4(Q, 1.0)).xyz, vd = (scn_node.modelViewTransform * float4(along, 0.0)).xyz;
     float3 vs = normalize(cross(vd, vp) + float3(1e-5, 0.0, 0.0));
     bool upper = rib.y >= 1.0, brakes = row > 3;
-    float real = brakes || upper ? 0.0011 : 0.0016, least = length(vp) * 0.00062, wide = max(real, least);
+    float real = brakes || upper ? 0.0008 : 0.0011, least = length(vp) * 0.00055, wide = max(real, least);
     Q += (scn_node.inverseModelViewTransform * float4(vs * rib.x * wide, 0.0)).xyz;
     float3 c = brakes ? RGB_BRAKE : row < 2 ? RGB_A : row == 2 ? RGB_B : RGB_C;
-    if (upper && !brakes) { c = mix(c, RGB_UP, 0.45); }
+    if (upper && !brakes) { c = mix(c, RGB_UP, 0.55); }
     if (!upper && !brakes && f < 0.012) { c = RGB_SLEEVE; }                // soft links
     c *= clamp(skyCol * 0.45 + sunCol * 0.65, 0.0, 1.2);
     _geometry.position.xyz = Q;
-    out.rope = float4(c, clamp(real / least, upper || brakes ? 0.42 : 0.62, 1.0));
-    """.replacingOccurrences(of: "RGB_BRAKE", with: rgb(0xC9CEC4)).replacingOccurrences(of: "RGB_A", with: rgb(0xE0304F)).replacingOccurrences(of: "RGB_B", with: rgb(0xF0672B))
-        .replacingOccurrences(of: "RGB_C", with: rgb(0xCB3A34)).replacingOccurrences(of: "RGB_UP", with: rgb(0xE9C7B8)).replacingOccurrences(of: "RGB_SLEEVE", with: rgb(0xEFE3B8))
+    out.rope = float4(c, clamp(real / least, upper || brakes ? 0.62 : 0.68, 1.0));
+    """.replacingOccurrences(of: "RGB_BRAKE", with: rgb(0xA9ADB2)).replacingOccurrences(of: "RGB_A", with: rgb(0x9C2F3C)).replacingOccurrences(of: "RGB_B", with: rgb(0x2F5C9E))
+        .replacingOccurrences(of: "RGB_C", with: rgb(0x8E3A7C)).replacingOccurrences(of: "RGB_UP", with: rgb(0x9FA3AC)).replacingOccurrences(of: "RGB_SLEEVE", with: rgb(0xEFE3B8))
 
     init(_ st: Style = Style(), detailed: Bool = true) {
         buildWing(st, detailed)
@@ -212,16 +229,53 @@ final class GliderNode {
     float2 w = in.wingUV;
     bool top = _surface.diffuse.r > 0.5;
     float x = w.y, s = (w.x + 1.0) * 0.5 * CELLS, f = fract(s), arch = sin(f * 3.14159);
-    float v = abs((floor(s) + 0.5) / CELLS * 2.0 - 1.0), vv = abs(w.x), ax = fwidth(x) + 0.001, av = fwidth(vv) + 0.001;
+    float vv = abs(w.x), ax = fwidth(x) + 0.001, av = fwidth(vv) + 0.001;
     float3 c = cMain;
-    // Front band: pink across the centre, dark blue wedges at its ends
-    float k = clamp(v / 0.64, 0.0, 1.0), front = (0.37 * sqrt(max(0.0, 1.0 - pow(k, 5.0)))) + (v < 0.62 ? 0.035 * arch : -1.0);
+    // Every edge follows the span without a step; within a cell it bows out a little, as sewn panels do, and meets the next one on the seam.
+    // Front band: one colour across the centre, wedges of the other at its ends
+    float k = clamp(vv / 0.64, 0.0, 1.0), bow = 0.022 * arch;
+    float front = 0.37 * sqrt(max(0.0, 1.0 - pow(k, 5.0))) + bow * smoothstep(1.0, 0.85, k) - step(1.0, k);
     float3 band = mix(cBand, cEnd, smoothstep(-av, av, vv - (0.33 + 0.42 * pow(max(x, 0.0), 0.8))));
-    if (top) { c = mix(c, band, 1.0 - smoothstep(-ax, ax, x - front)); }
-    // Rear band on both surfaces: a pink wedge that turns blue towards the tip
-    float rear = v < 0.27 ? 2.0 : mix(1.0, 0.70, smoothstep(0.27, 0.50, v)) + 0.20 * smoothstep(0.72, 1.0, v) + 0.03 * arch - 0.015;
+    if (top && PATTERN == 0) { c = mix(c, band, 1.0 - smoothstep(-ax, ax, x - front)); }
+    // Rear band on both surfaces: a wedge that changes colour towards the tip
+    float rear = mix(1.03, 0.70, smoothstep(0.25, 0.50, vv)) + 0.20 * smoothstep(0.72, 1.0, vv) + bow;
     float3 tail = mix(cBand, cEnd, smoothstep(-av, av, vv - (0.545 + 0.35 * (x - 0.7))));
-    c = mix(c, tail, smoothstep(-ax, ax, x - rear));
+    if (PATTERN == 0) { c = mix(c, tail, smoothstep(-ax, ax, x - rear)); }
+    if (PATTERN == 2) {
+        // Eiko: a solid block in the middle of the nose that runs out along the span as a sash and ends at the back of the tip
+        float mid = 0.13 + 0.50 * pow(vv, 1.5), wide = 0.105 * (1.0 - 0.45 * vv) * smoothstep(0.97, 0.90, vv);
+        float sash = 1.0 - smoothstep(-ax, ax, abs(x - mid) - wide - bow * 0.5);
+        c = mix(c, cEnd, sash * (top ? 1.0 : 0.85) * smoothstep(0.20, 0.20 + av, vv));
+        float thin = 1.0 - smoothstep(-ax, ax, abs(x - mid - wide - 0.075) - 0.018);
+        c = mix(c, cBand, thin * (top ? 1.0 : 0.85) * smoothstep(0.24, 0.24 + av, vv) * smoothstep(0.90, 0.90 - av, vv));
+        float block = (1.0 - smoothstep(-ax, ax, x - 0.30 - bow)) * (1.0 - smoothstep(-av, av, vv - 0.27 + 0.22 * x));
+        if (top) { c = mix(c, cBand, block); }
+        c = mix(c, cEnd, smoothstep(-ax, ax, x - 0.975));
+    }
+    if (PATTERN == 3) {
+        // Niviuk: a stripe that comes in from the tip along the span, opens into a wedge and thins out again; a diamond behind it
+        if (!top) { c = mix(c, float3(0.80, 0.81, 0.83), smoothstep(-ax, ax, x - 0.09)); }
+        float in_ = smoothstep(0.62, 0.36, vv), mid = 0.44 - 0.22 * in_, wide = mix(0.030, 0.085, smoothstep(0.64, 0.46, vv)) * smoothstep(0.16, 0.40, vv);
+        if (top) {
+            c = mix(c, cBand, (1.0 - smoothstep(-ax, ax, abs(x - mid) - wide)) * step(0.16, vv));
+            float d = vv + 0.32 * (x - 0.68);
+            float dia = smoothstep(-ax, ax, x - 0.56) * (1.0 - smoothstep(-ax, ax, x - 0.84)) * smoothstep(-av, av, d - 0.46) * (1.0 - smoothstep(-av, av, d - 0.66));
+            c = mix(c, cEnd, dia);
+        }
+    }
+    if (PATTERN == 1) {
+        // White heart, a broad sash of pastel blue, pastel orange tips; white pinstripes between them, all swept the same way
+        float d = vv + 0.20 * (x - 0.5);
+        c = mix(c, cEnd, smoothstep(-av, av, d - 0.36));
+        c = mix(c, cMain, 1.0 - smoothstep(0.011, 0.011 + av, abs(d - 0.40)));
+        c = mix(c, cMain, smoothstep(-av, av, d - 0.61));
+        c = mix(c, cBand, smoothstep(-av, av, d - 0.635));
+        c = mix(c, cMain, 1.0 - smoothstep(0.008, 0.008 + av, abs(d - 0.90)));
+        // Orange nose over the heart, running out into the sash
+        float nose = 0.135 * sqrt(max(0.0, 1.0 - pow(vv / 0.42, 4.0)));
+        if (top && vv < 0.42) { c = mix(c, cBand, 1.0 - smoothstep(-ax, ax, x - nose)); }
+        c = mix(c, mix(cEnd, cBand, step(0.62, d)), smoothstep(-ax, ax, x - 0.972));
+    }
     if (!top) {
         c *= 0.93;
         // Air intakes: dark mouths under the nose of each cell
@@ -231,7 +285,17 @@ final class GliderNode {
     // Rib seams, and the diagonal ribs showing through against the light
     float edge = min(f, 1.0 - f), fs = fwidth(s);
     float seam = (1.0 - smoothstep(0.02, 0.05 + fs, edge)) * clamp(0.6 / (1.0 + fs * 3.0), 0.0, 1.0);
-    c *= 1.0 - seam * 0.30;
+    c *= 1.0 - seam * 0.26;
+    // Small extra ribs halve each cell at the trailing edge
+    float mini_ = smoothstep(0.80, 0.84, x) * (1.0 - smoothstep(0.015, 0.035 + fs, abs(f - 0.5))) * clamp(0.6 / (1.0 + fs * 3.0), 0.0, 1.0);
+    c *= 1.0 - mini_ * 0.16;
+    // Ripstop: a fine square weave, only from very close
+    float2 rip = abs(fract(float2(s * 9.0, x * 120.0)) - 0.5), rf = fwidth(float2(s * 9.0, x * 120.0));
+    float2 thread_ = smoothstep(0.5 - rf * 1.2 - 0.04, float2(0.5), rip) * (1.0 - smoothstep(0.15, 0.45, rf));
+    c *= 1.0 - max(thread_.x, thread_.y) * 0.05;
+    // The cloth is stretched between the ribs: shallow folds fan out from the seams towards the back
+    float tension = sin(x * 46.0 + sin(s * 1.7) * 2.0) * sin(x * 19.0 + s * 0.9) * smoothstep(0.30, 0.0, edge) * smoothstep(0.12, 0.35, x) * (1.0 - smoothstep(0.02, 0.10, fwidth(x) * 7.0));
+    _surface.normal = normalize(_surface.normal + normalize(cross(_surface.normal, float3(1.0, 0.0, 0.0)) + 1e-4) * tension * 0.10);
     c *= 1.0 - 0.10 * (1.0 - smoothstep(0.0, 0.004 + ax, abs(x - 0.06))) * (top ? 1.0 : 0.0);
     float3 sv = normalize((scn_frame.viewTransform * float4(sunDir, 0.0)).xyz);
     float through = max(dot(-_surface.normal, sv), 0.0);
@@ -241,8 +305,12 @@ final class GliderNode {
     """
     /// Lettering strokes on a 1 x 1.4 grid.
     private static let glyphs: [Character: [[V2]]] = [
+        " ": [], "K": [[V2(0, 0), V2(0, 1.4)], [V2(0.95, 1.4), V2(0, 0.6)], [V2(0.3, 0.85), V2(1, 0)]], "O": [[V2(0.3, 0), V2(0, 0.35), V2(0, 1.05), V2(0.3, 1.4), V2(0.7, 1.4), V2(1, 1.05), V2(1, 0.35), V2(0.7, 0), V2(0.3, 0)]],
+        "Y": [[V2(0, 1.4), V2(0.5, 0.7), V2(1, 1.4)], [V2(0.5, 0.7), V2(0.5, 0)]], "T": [[V2(0, 1.4), V2(1, 1.4)], [V2(0.5, 1.4), V2(0.5, 0)]], "H": [[V2(0, 0), V2(0, 1.4)], [V2(1, 0), V2(1, 1.4)], [V2(0, 0.7), V2(1, 0.7)]],
+        "R": [[V2(0, 0), V2(0, 1.4), V2(0.75, 1.4), V2(1, 1.2), V2(1, 0.8), V2(0.75, 0.6), V2(0, 0.6)], [V2(0.55, 0.6), V2(1, 0)]],
+        "2": [[V2(0, 1.1), V2(0.3, 1.4), V2(0.7, 1.4), V2(1, 1.1), V2(0.95, 0.8), V2(0, 0), V2(1, 0)]], "5": [[V2(1, 1.4), V2(0.1, 1.4), V2(0.05, 0.8), V2(0.7, 0.85), V2(1, 0.55), V2(0.95, 0.2), V2(0.65, 0), V2(0, 0.05)]],
         "Λ": [[V2(0, 0), V2(0.5, 1.4), V2(1, 0)]], "D": [[V2(0, 0), V2(0, 1.4), V2(0.6, 1.4), V2(1, 1), V2(1, 0.4), V2(0.6, 0), V2(0, 0)]],
-        "V": [[V2(0, 1.4), V2(0.5, 0), V2(1, 1.4)]], "N": [[V2(0, 0), V2(0, 1.4), V2(1, 0), V2(1, 1.4)]],
+        "M": [[V2(0, 0), V2(0, 1.4), V2(0.5, 0.6), V2(1, 1.4), V2(1, 0)]], "V": [[V2(0, 1.4), V2(0.5, 0), V2(1, 1.4)]], "N": [[V2(0, 0), V2(0, 1.4), V2(1, 0), V2(1, 1.4)]],
         "C": [[V2(1, 1.15), V2(0.7, 1.4), V2(0.3, 1.4), V2(0, 1.05), V2(0, 0.35), V2(0.3, 0), V2(0.7, 0), V2(1, 0.25)]],
         "E": [[V2(0.95, 0), V2(0, 0), V2(0, 1.4), V2(0.95, 1.4)], [V2(0, 0.7), V2(0.85, 0.7)]], "P": [[V2(0, 0), V2(0, 1.4), V2(0.75, 1.4), V2(1, 1.2), V2(1, 0.8), V2(0.75, 0.6), V2(0, 0.6)]],
         "I": [[V2(0.3, 0), V2(0.3, 1.4)]], "U": [[V2(0, 1.4), V2(0, 0.3), V2(0.3, 0), V2(0.7, 0), V2(1, 0.3), V2(1, 1.4)]], "L": [[V2(0, 1.4), V2(0, 0), V2(0.9, 0)]],
@@ -250,20 +318,28 @@ final class GliderNode {
     ]
 
     private func buildWing(_ st: Style, _ detailed: Bool) {
-        let plan = st.comp ? Plan(span: 12.2, chord: 2.45, arc: 1.05, cells: 56, taper: 0.72) : Plan()
-        let K = GliderNode.scale, R = plan.radius, arc = plan.arc, hub = plan.hub, root0 = plan.chord * K, cells = plan.cells, sub = detailed ? 6 : 2
-        let xs: [Float] = [0, 0.004, 0.012, 0.028, 0.055, 0.1, 0.17, 0.26, 0.37, 0.48, 0.58, 0.67, 0.76, 0.85, 0.93, 1]
+        small = st.mini ? 0.82 : 1
+        // Flat span, chord and cells as published by the makers
+        let plan = st.mini ? Plan(span: 7.7, chord: 2.35, arc: 1.0, cells: 30, taper: 0.5, crown: 6.5) : st.wing == .eiko ? Plan(span: 10.04, chord: 2.60, arc: 1.05, cells: 38, taper: 0.54, crown: 7.5)
+            : st.wing == .koyot ? Plan(span: 10.72, chord: 2.77, arc: 1.06, cells: 39, taper: 0.56, crown: 7.9) : st.wing == .hiko ? Plan(span: 10.62, chord: 2.38, arc: 1.08, cells: 55, taper: 0.64, crown: 7.6) : st.comp ? Plan(span: 12.2, chord: 2.45, arc: 1.05, cells: 56, taper: 0.72) : Plan()
+        let K = GliderNode.scale, R = plan.radius, arc = plan.arc, hub = plan.hub, root0 = plan.chord * K, cells = plan.cells, sub = detailed ? 8 : 2
+        let xs: [Float] = [0, 0.004, 0.012, 0.028, 0.055, 0.1, 0.17, 0.25, 0.34, 0.43, 0.53, 0.62, 0.71, 0.80, 0.86, 0.93, 1]
 
         // The leading edge sweeps back like an ellipse, the trailing edge comes gently forward.
         func sweep(_ u: Float) -> Float { plan.taper * (1 - sqrt(max(0, 1 - 0.985 * u * u))) }
         func chord(_ u: Float) -> Float { root0 * (1 - 0.2 * u * u - sweep(u)) }
+        /// How a cell rounds out between its ribs: a true arc, not a crease. Behind 80 % of the chord a small rib splits it in two.
+        func bulge(_ f: Float, _ x: Float) -> Float {
+            let one = 4 * f * (1 - f), h = (f * 2).truncatingRemainder(dividingBy: 1), two = 4 * h * (1 - h) * 0.55
+            return one + (two - one) * smooth(0.78, 0.86, x)
+        }
         func pt(_ u: Float, _ x: Float, _ up: Bool) -> V3 {
             let a = u * arc, c = chord(u)
             let yt = 5 * 0.175 * (0.2969 * sqrt(x) - 0.126 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1036 * x * x * x * x)
             let camber = 0.11 * x * (1 - x)
             // Air pressure rounds each cell out between its ribs.
             let q = (u + 1) / 2 * Float(cells), f = q - floor(q)
-            let puff = pow(max(0, sin(f * .pi)), 0.65) * 0.32 * (2 * R * arc / Float(cells)) * (1 - 0.75 * x) * min(1, x * 14 + 0.12)
+            let puff = bulge(f, x) * 0.20 * (2 * R * arc / Float(cells)) * (1 - 0.55 * x) * min(1, x * 14 + 0.12)
             let th = c * (up ? yt + camber : -0.5 * yt + camber) + (up ? puff : -puff * 0.6)
             let rr = R + th - 0.3 * pow(abs(u), 9)
             return V3(sin(a) * rr, hub + cos(a) * rr, root0 * (sweep(u) - 0.4) + x * c)
@@ -306,7 +382,7 @@ final class GliderNode {
         // Winglets: slim inflated fins near the tips, pointing past the trailing edge
         var d = Mesh()
         let fin = Mesh.rgb(st.colors[1])
-        for s: Float in [-1, 1] {
+        for s: Float in st.wing.pattern < 2 ? [-1, 1] : [] {
             let u = 0.74 * s, out = V3(sin(u * arc), cos(u * arc), 0), along = V3(cos(u * arc), -sin(u * arc), 0) * s, n = 14
             func rib(_ k: Int) -> (V3, V3, V3, Float) {
                 let f = Float(k) / Float(n), x = 0.34 + 0.6 * f, b = pt(u, x, true) - out * 0.03, w = 0.075 * K * sin(.pi * min(1, pow(f, 0.7) * 0.97 + 0.02))
@@ -343,16 +419,24 @@ final class GliderNode {
             }
         }
         if detailed {
-            let ink = st.comp ? Mesh.rgb(0xEDEEF1) : Mesh.rgb(0x1A1C22)
+            let ink = st.mini ? Mesh.rgb(0x33465A) : st.comp ? Mesh.rgb(0xEDEEF1) : Mesh.rgb(0x1A1C22)
             for s: Float in [-1, 1] {
-                write("ΛDVΛNCE", 0.865, 0.24, 0.078 * K, top: true, side: s, ink)
-                if !st.comp { write("PI ULS", 0.80, 0.2, 0.095 * K, top: false, side: s, ink) }
+                if st.mini { write("MINI", 0.84, 0.26, 0.10 * K, top: true, side: s, ink); write("MINI", 0.70, 0.22, 0.17 * K, top: false, side: s, ink); continue }
+                switch st.wing {
+                case .eiko: write("EIKO 2", 0.80, 0.30, 0.13 * K, top: false, side: s, ink); write("SUPΛIR", 0.90, 0.30, 0.075 * K, top: true, side: s, ink); continue
+                case .koyot: write("KOYOT 5", 0.84, 0.56, 0.085 * K, top: true, side: s, Mesh.rgb(0xE9EAEC)); write("NIVIUK", 0.66, 0.30, 0.15 * K, top: false, side: s, Mesh.rgb(0xD8262B)); continue
+                case .hiko: write("HIKO P", 0.84, 0.56, 0.085 * K, top: true, side: s, Mesh.rgb(0xE9EAEC)); write("NIVIUK", 0.66, 0.30, 0.15 * K, top: false, side: s, Mesh.rgb(0xC2185F)); continue
+                default: break
+                }
+                write("ΛDVΛNCE", 0.865, 0.24, 0.078 * K, top: true, side: s, st.spectra ? Mesh.rgb(0xE4E8E8) : ink)
+                if !st.comp { write("PI ULS", 0.80, 0.2, 0.095 * K, top: false, side: s, st.spectra ? Mesh.rgb(0xE4E8E8) : ink) }
             }
         }
         wing.addChildNode(d.node(trim))
 
         // Lines: a main line per group, two forks above it, then the attachment points on the ribs. Four risers a side, plus the brakes.
         var rig = Mesh()
+        let tabs: Float = detailed ? 0.06 : 0
         let foot = V3(0.27, 1.25, 0)
         struct End { var target: V3, w: V2, f: Float }
         func line(_ a: End, _ b: End, row: Int, upper: Bool, from t0: Float = 0, to t1: Float = 1) {
@@ -368,8 +452,18 @@ final class GliderNode {
             v(a, -1, t0); v(b, 1, t1); v(b, -1, t1)
         }
         func attach(_ u: Float, _ x: Float) -> End {
-            let q = min((u * Float(cells) / 2).rounded() / (Float(cells) / 2), 0.985) * (u < 0 ? 1 : 1)
-            return End(target: pt(q, x, false), w: V2(q, x), f: 1)
+            // Always on a rib, never in the middle of a cell; the line ends in the loop of a small tab sewn into the seam
+            let ribs = Float(cells), q = min(((u + 1) / 2 * ribs).rounded(), ribs - 1) / ribs * 2 - 1
+            let out = V3(sin(q * arc), cos(q * arc), 0), skin = pt(q, x, false)
+            return End(target: x < 0.99 ? skin - out * tabs : skin, w: V2(q, x), f: 1)
+        }
+        var loops = Mesh()
+        func tab(_ e: End) {
+            let q = e.w.x, out = V3(sin(q * arc), cos(q * arc), 0), across = V3(cos(q * arc), -sin(q * arc), 0), top = e.target + out * (tabs + 0.02)
+            for (side, wide) in [(across, Float(0.004)), (V3(0, 0, 1), Float(0.028))] {
+                let a = side * wide, n = cross(side, out)
+                put([top - a * 1.5, top + a * 1.5, e.target + a, e.target - a], [n, n, n, n], [V2](repeating: e.w, count: 4), Mesh.rgb(st.mini ? 0x4A5B6E : 0x2A303A), &loops)
+            }
         }
         func mirrored(_ e: End, _ s: Float) -> End { End(target: V3(e.target.x * s, e.target.y, e.target.z), w: V2(e.w.x * s, e.w.y), f: e.f) }
         func middle(_ e: [End], _ f: Float) -> End {
@@ -385,6 +479,7 @@ final class GliderNode {
                 let points = (0..<4).map { attach((Float(g * 4 + $0) + 0.75) / Float(groups * 4) * 0.985, x) }
                 let pairs = [middle(Array(points[0...1]), 0.84), middle(Array(points[2...3]), 0.84)], fork = middle(points, 0.58)
                 pullers[row].append(fork.target)
+                if detailed { for p in points { tab(p); tab(mirrored(p, -1)) } }
                 for s: Float in [-1, 1] {
                     let cuts = detailed ? 6 : 1, m = mirrored(fork, s)
                     for c in 0..<cuts {
@@ -420,12 +515,13 @@ final class GliderNode {
         let ln = rig.node(lineMat, shadow: false)
         ln.geometry!.boundingBox = (SCNVector3(-9, -2, -6), SCNVector3(9, 12, 6))
         wing.addChildNode(ln)
+        if detailed { wing.addChildNode(loops.node(trim, shadow: false)) }
         for (k, c) in zip(["cMain", "cBand", "cEnd"], st.colors) { fabric.setValue(NSValue(scnVector3: SCNVector3(Mesh.rgb(c))), forKey: k) }
         let bend = GliderNode.deform.replacingOccurrences(of: "CHORD", with: "\(root0)").replacingOccurrences(of: "HUB", with: "\(hub)")
         let ropes = GliderNode.rigging.replacingOccurrences(of: "CHORD", with: "\(root0)").replacingOccurrences(of: "HUB", with: "\(hub)")
         for mt in cloth {
             var mods: [SCNShaderModifierEntryPoint: String] = [.geometry: mt === lineMat ? ropes : bend]
-            if mt === fabric { mods[.surface] = GliderNode.panels.replacingOccurrences(of: "CELLS", with: "\(cells).0") } else if mt === trim { mods[.surface] = Look.cloth } else { mods[.surface] = GliderNode.ropeColor }
+            if mt === fabric { mods[.surface] = GliderNode.panels.replacingOccurrences(of: "CELLS", with: "\(cells).0").replacingOccurrences(of: "PATTERN", with: "\(st.wing.pattern)") } else if mt === trim { mods[.surface] = Look.cloth } else { mods[.surface] = GliderNode.ropeColor }
             mt.shaderModifiers = mods
             set(mt)
             Look.follow(mt)
@@ -434,7 +530,12 @@ final class GliderNode {
     /// Where the brake line splits: follows the hand, and the wing when it folds back or stalls.
     private static func brakeFork(_ s: Float, _ b: Float = 0, fold: Float = 0, stall: Float = 0) -> V3 { V3(1.25 * s, 4.7 - b * 0.62, 1.15 + fold * 0.35 - stall * 0.2) }
     private func set(_ m: SCNMaterial, _ l: Float = 0, _ r: Float = 0, flap: Float = 0, bar: Float = 0, lean: Float = 0, load: Float = 0, slack: Float = 0, wind: Float = 0.5, fold: Float = 0, stall: Float = 0) {
-        for (k, v) in [("brakeL", l), ("brakeR", r), ("flap", flap), ("bar", bar), ("lean", lean), ("load", load), ("slack", slack), ("fold", fold), ("stall", stall), ("wind", wind)] { m.setValue(NSNumber(value: v), forKey: k) }
+        if m === lineMat {
+            rig[14] = SIMD4(l, r, flap, bar); rig[15] = SIMD4(lean, load, slack, wind); rig[16] = SIMD4(fold, stall, tuck.x, tuck.y); rig[17] = SIMD4(loose.x, loose.y, nerve.x, nerve.y)
+            sendRig()
+            return
+        }
+        for (k, v) in [("brakeL", l), ("brakeR", r), ("flap", flap), ("bar", bar), ("lean", lean), ("load", load), ("slack", slack), ("fold", fold), ("stall", stall), ("wind", wind), ("tuckL", tuck.x), ("tuckR", tuck.y), ("nerveL", nerve.x), ("nerveR", nerve.y)] { m.setValue(NSNumber(value: v), forKey: k) }
     }
 
     // MARK: Pilot
@@ -522,13 +623,41 @@ final class GliderNode {
         let legMat = material(gloss: 0.2, grain: 0.42, relief: 2.6), kneeMat = material(gloss: 0.6)
         var cocoon = Mesh()
         if st.pod {
-            // Cocoon with racing stripes and a speed-bar plate at the feet
-            cocoon.loft([R(c: V3(0, -0.02, 0.0), rx: 0.27, ry: 0.22), R(c: V3(0, 0, -0.3), rx: 0.25, ry: 0.2), R(c: V3(0, 0.03, -0.65), rx: 0.2, ry: 0.165),
-                    R(c: V3(0, 0.05, -0.72), rx: 0.19, ry: 0.158), R(c: V3(0, 0.07, -1.0), rx: 0.145, ry: 0.13), R(c: V3(0, 0.09, -1.3), rx: 0.1, ry: 0.12),
-                    R(c: V3(0, 0.1, -1.36), rx: 0.05, ry: 0.07)], sides: 22) { i, f in
-                i == 2 ? white : abs(f - 0.75) < 0.07 || abs(f - 0.25) < 0.07 ? accent : i > 4 ? mid : suit * 0.75
+            // Cocoon: matt black stretch fabric over a stiff footplate. Seams run along it, the cloth creases at the knees.
+            let black = Mesh.rgb(0x17181A), panel = Mesh.rgb(0x1F2124), piping = Mesh.rgb(0x35383D)
+            func along(_ k: [(z: Float, y: Float, x: Float, h: Float)], _ v: Float) -> (c: V3, rx: Float, ry: Float) {
+                let s = v * Float(k.count - 1), i = min(Int(s), k.count - 2), f = s - Float(i), p = k[max(i - 1, 0)], a = k[i], b = k[i + 1], q = k[min(i + 2, k.count - 1)]
+                func soft(_ p: Float, _ a: Float, _ b: Float, _ q: Float) -> Float { 0.5 * (2 * a + (b - p) * f + (2 * p - 5 * a + 4 * b - q) * f * f + (3 * a - p - 3 * b + q) * f * f * f) }
+                return (V3(0, soft(p.y, a.y, b.y, q.y), soft(p.z, a.z, b.z, q.z)), max(soft(p.x, a.x, b.x, q.x), 0.002), max(soft(p.h, a.h, b.h, q.h), 0.002))
             }
-            cocoon.loft([R(c: V3(0, 0.4, 0.38), rx: 0.235, ry: 0.24), R(c: V3(0, 0.4, 0.58), rx: 0.185, ry: 0.17), R(c: V3(0, 0.37, 0.8), rx: 0.11, ry: 0.09), R(c: V3(0, 0.33, 0.98), rx: 0.03, ry: 0.03)], sides: 14) { _, _ in suit * 0.75 }
+            let body: [(z: Float, y: Float, x: Float, h: Float)] = [(0.06, -0.03, 0.275, 0.20), (-0.18, -0.01, 0.262, 0.205), (-0.45, 0.02, 0.232, 0.185), (-0.72, 0.045, 0.192, 0.16), (-0.98, 0.065, 0.152, 0.138), (-1.20, 0.08, 0.124, 0.124), (-1.31, 0.085, 0.108, 0.116), (-1.345, 0.085, 0.07, 0.08), (-1.352, 0.085, 0.002, 0.002)]
+            cocoon.sheet(rows: 110, cols: 64) { v, a in
+                let q = along(body, v), d = V3(cos(a), sin(a), 0), z = -q.c.z
+                let seam = min(abs(sin(a * 2 + 0.5)), 1), knee = exp(-pow((z - 0.48) / 0.2, 2)), plate = smooth(1.17, 1.22, z)
+                let crease = (sin(z * 62 + sin(a * 3) * 1.6 + 3 * wobble(V2(a, z * 4), 61)) * 0.004 * (0.3 + knee) + (wobble(V2(cos(a) * 2 + 5, z * 5 + sin(a) * 2), 63) - 0.5) * 0.014) * (1 - plate)
+                let dent = -0.006 * exp(-pow(seam / 0.05, 2)), r = 1 + (crease + dent) / 0.18
+                let col = seam < 0.035 ? piping : plate > 0.5 ? panel * 1.15 : abs(sin(a)) > 0.72 ? panel : black
+                return (q.c + V3(d.x * q.rx * r, d.y * q.ry * r, 0), col)
+            }
+            // Zip of the leg cover, down the middle on top
+            for k in 0..<26 {
+                let v0 = 0.10 + Float(k) * 0.022, a = along(body, v0), b = along(body, v0 + 0.022)
+                cocoon.tube(a.c + V3(0, a.ry * 1.01, 0), b.c + V3(0, b.ry * 1.01, 0), 0.0045, piping, sides: 5)
+            }
+            // Behind the back: an inflated fairing, filled by the airflow. Rounded at the shoulders, it narrows to an upright trailing edge.
+            let tail: [(z: Float, y: Float, x: Float, h: Float)] = [(0.30, 0.30, 0.225, 0.30), (0.44, 0.315, 0.232, 0.335), (0.60, 0.325, 0.205, 0.335), (0.78, 0.335, 0.158, 0.305), (0.96, 0.345, 0.106, 0.262), (1.12, 0.355, 0.058, 0.215), (1.24, 0.362, 0.022, 0.172), (1.29, 0.365, 0.004, 0.150)]
+            cocoon.sheet(rows: 90, cols: 72) { v, a in
+                let q = along(tail, v), d = V3(cos(a), sin(a), 0)
+                // Fuller at the sides than an ellipse; four chambers bulge gently between their seams
+                let e: Float = 0.82, x = (d.x < 0 ? -1 : 1) * pow(abs(d.x), e), y = (d.y < 0 ? -1 : 1) * pow(abs(d.y), e)
+                let cell = abs(sin((y * 0.5 + 0.5) * 4 * .pi)), puff = pow(cell, 0.4), fade = 1 - smooth(0.8, 1, v)
+                let wr = (wobble(V2(v * 9, y * 4 + x), 67) - 0.5) * 0.010 * fade
+                let col = cell < 0.10 && abs(d.x) > 0.25 ? piping : v < 0.05 ? piping : black * (0.94 + 0.12 * puff)
+                return (q.c + V3(x * (q.rx * (0.95 + 0.05 * puff) + wr), y * (q.ry + wr), 0), col)
+            }
+            // Air intake on each side, and the edge that keeps the tail stiff
+            for s: Float in [-1, 1] { cocoon.blob(V3(0.215 * s, 0.40, 0.40), V3(0.022, 0.05, 0.028), detail: 2) { _ in black * 0.35 } }
+            cocoon.tube(V3(0, 0.222, 1.288), V3(0, 0.508, 1.288), 0.007, piping, sides: 8)
         }
             for s: Float in [-1, 1] {
                 var m = Mesh(), shell = Mesh(), lower = Mesh(), shoe = Mesh(), grip = Mesh()      // thigh, knee pad, shin, boot, sole
@@ -567,7 +696,7 @@ final class GliderNode {
             var bar = Mesh()
             bar.tube(V3(-0.17, -0.44, -0.74), V3(0.17, -0.44, -0.74), 0.012, accent, sides: 10)                      // speed bar, stowed on foot
             speedBar = bar.node(kneeMat); pilot.addChildNode(speedBar)
-            if st.pod { podNode.addChildNode(cocoon.node(legMat)); pilot.addChildNode(podNode) }
+            if st.pod { podNode.addChildNode(cocoon.node(material(gloss: -0.04, grain: 0.10, relief: 0.9))); pilot.addChildNode(podNode) }
         if st.reserve {
             m.loft([R(c: V3(0.25, 0.0, 0.12), rx: 0.1, ry: 0.07), R(c: V3(0.33, 0.02, 0.12), rx: 0.11, ry: 0.09), R(c: V3(0.37, 0.02, 0.12), rx: 0.08, ry: 0.06)], sides: 12) { _, _ in Mesh.rgb(0xD8262F) }
             m.tube(V3(0.36, 0.1, 0.06), V3(0.36, 0.1, 0.18), 0.015, white)
@@ -767,7 +896,7 @@ final class GliderNode {
             t.blendMode = .alpha
             t.isLightingEnabled = false
             let n = SCNNode()
-            n.simdPosition = V3((st.comp ? 6.3 : 5.15) * s, st.comp ? 4.0 : 4.6, 1.3)
+            n.simdPosition = V3((st.mini ? 4.1 : st.comp ? 6.3 : 5.15) * s, st.mini ? 4.1 : st.comp ? 4.0 : 4.6, 1.3)
             n.addParticleSystem(t)
             wing.addChildNode(n)
             tips.append(t)
@@ -779,6 +908,18 @@ final class GliderNode {
     }
 
     // MARK: Animation
+    /// Ends of all lines and the state of the cloth, for the line shader.
+    private var rig = [SIMD4<Float>](repeating: SIMD4(0, 1, 0, 1), count: 18)
+    /// Left and right: folded tips, slack lines.
+    private var tuck = V2(), loose = V2(), nerve = V2()
+    private lazy var rigTex: MTLTexture = {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: 18, height: 1, mipmapped: false)
+        d.usage = .shaderRead; d.storageMode = .shared
+        let t = Look.device.makeTexture(descriptor: d)!
+        lineMat.setValue(Look.prop(t), forKey: "rigT")
+        return t
+    }()
+    private func sendRig() { rigTex.replace(region: MTLRegionMake2D(0, 0, 18, 1), mipmapLevel: 0, withBytes: rig, bytesPerRow: 18 * 16) }
     private func poseRisers(_ f: Flight? = nil) {
         let bar = f?.bar ?? 0, limp = f.map { max($0.stall, $0.fold) } ?? 0, loose = f.map { $0.outcome == nil ? clamp((0.45 - $0.gForce) * 2, 0, 1) + 0.8 * limp : 1 } ?? 0
         for r in risers {
@@ -786,7 +927,9 @@ final class GliderNode {
             // Every strap points along the pull of the lines it carries, so harness, riser and line make one straight path.
             let pulls = loads.map { wing.simdConvertPosition(V3($0.x * r.side, $0.y, $0.z), to: root) }
             func along(_ a: V3, _ to: V3, _ l: Float) -> V3 { a + normalize(to - a) * l }
-            let hook = pilot.simdConvertPosition(r.hook, to: root), split = along(hook, (pulls[0] * 2 + pulls[1] + pulls[2] * 2 + pulls[3]) / 6, 0.115)
+            // Webbing gives a little: the loaded side stretches, the light one rides up
+            let carry = f.map { r.side < 0 ? $0.loadL : $0.loadR } ?? 1, drop = V3(0, clamp((1 - carry) * 0.035, -0.05, 0.03), 0)
+            let hook = pilot.simdConvertPosition(r.hook, to: root) + drop, split = along(hook, (pulls[0] * 2 + pulls[1] + pulls[2] * 2 + pulls[3]) / 6, 0.115)
             // The bar closes the speed system between the two pulleys: A comes down 17 cm, B 11, C stays.
             let front = along(split, (pulls[0] * 2 + pulls[1]) / 3, 0.29 - 0.17 * bar), rear = along(split, (pulls[2] + pulls[3]) / 2, 0.29)
             var ends = [along(front, pulls[0], 0.255), along(front, pulls[1], 0.255), along(rear, pulls[2], 0.255 - 0.11 * bar), along(rear, pulls[3], 0.255)]
@@ -797,18 +940,15 @@ final class GliderNode {
             stretch(r.link, front, rear + (ends[2] - rear) * 0.30)
             for m in r.mats { m.setValue(NSNumber(value: min(loose, 1)), forKey: "loose") }
             // Brake line: hand, ring on the C riser, fork under the trailing edge
-            let fork = GliderNode.brakeFork(r.side, brake, fold: f?.fold ?? 0, stall: f?.stall ?? 0), knot = wing.simdConvertPosition(fork, to: root)
+            let fork = GliderNode.brakeFork(r.side, brake, fold: f?.fold ?? 0, stall: f?.stall ?? 0) * V3(small, small, small), knot = wing.simdConvertPosition(fork, to: root)
             let hold = rear + (ends[3] - rear) * 0.45, ring = along(hold, knot * 0.5 + hold * 0.5 + V3(0.05 * r.side, 0, 0.35), 0.06)
             stretch(r.guide, hold, ring)
             // On the ground the hands have let go.
             let held = arms.count == 2 && f?.outcome == nil, hand = held ? pilot.simdConvertPosition(arms[i].hand.simdPosition + V3(0, 0.13, -0.012), to: root) : ring
-            var all = ends.map { wing.simdConvertPosition($0, from: root) } + [fork, wing.simdConvertPosition(ring, from: root), wing.simdConvertPosition(hand, from: root)]
-            while all.count < 8 { all.append(V3()) }
-            for k in 0..<2 {
-                let m = simd_float4x4(SIMD4(all[k * 4], 0), SIMD4(all[k * 4 + 1], 0), SIMD4(all[k * 4 + 2], 0), SIMD4(all[k * 4 + 3], 1))
-                lineMat.setValue(NSValue(scnMatrix4: SCNMatrix4(m)), forKey: "ends\(i == 0 ? "L" : "R")\(k)")
-            }
+            let all = ends.map { wing.simdConvertPosition($0, from: root) } + [fork, wing.simdConvertPosition(ring, from: root), wing.simdConvertPosition(hand, from: root)]
+            for (k, p) in all.enumerated() { rig[i * 7 + k] = SIMD4(p, 1) }
         }
+        sendRig()
     }
     /// Legs from seated (0) to standing (1), stepping with the stride when the pilot runs.
     private func poseLegs(_ f: Flight, _ t: Float, _ dt: Float) {
@@ -848,6 +988,8 @@ final class GliderNode {
         defer { poseRisers(f) }
         root.simdPosition = f.pos
         pilot.simdPosition = V3()
+        nerve = f.phase == .air && f.spiral < 0.3 ? V2(f.canopy.nerveL, f.canopy.nerveR) : V2()
+        tuck = V2(f.tuckL, f.tuckR); loose = f.phase == .air ? V2(f.slackL, f.slackR) : V2()
         poseLegs(f, t, dt)
         let yaw = simd_quatf(angle: -f.heading, axis: V3(0, 1, 0))
         let live = f.outcome == nil
@@ -869,20 +1011,21 @@ final class GliderNode {
             for m in cloth { set(m, flap: 0.35 * (1 - k)) }
             return
         }
-        let limp = max(f.stall, f.fold)
+        // In a deep stall the cloth is only half full: it sags and flutters
+        let limp = max(f.stall, f.fold, 0.30 * f.mush)
         let e = f.spiral, slack = clamp((0.45 - f.gForce) * 2, 0, 1) + 0.6 * limp
-        for m in cloth { set(m, f.brakeL, f.brakeR, flap: limp * 0.12, bar: f.bar, lean: f.weight * (1 - 0.5 * e), load: clamp(f.gForce - 1, -0.5, 4), slack: slack, wind: min(pow(f.speed / 10.8, 2), 5) / max(f.gForce, 0.9), fold: f.fold, stall: f.stall) }
+        for m in cloth { set(m, f.brakeL, f.brakeR, flap: limp * 0.12, bar: f.bar, lean: f.weight * (1 - 0.5 * e), load: clamp(f.gForce - 1, -0.5, 4), slack: slack, wind: min(pow(f.speed / 10.8, 2), 5) / max(f.gForce, 0.9), fold: f.fold, stall: max(f.stall, 0.22 * f.mush)) }
         poseArms(f.brakeL, f.brakeR)
 
         // Nose first, then bank: engaged, the leading edge looks straight at the planet.
-        root.simdOrientation = yaw * simd_quatf(angle: -f.dive * 1.35, axis: V3(1, 0, 0)) * simd_quatf(angle: -f.bank, axis: V3(0, 0, 1))
+        root.simdOrientation = yaw * simd_quatf(angle: -f.slip, axis: V3(0, 1, 0)) * simd_quatf(angle: -f.dive * 1.35, axis: V3(1, 0, 0)) * simd_quatf(angle: -f.bank, axis: V3(0, 0, 1))
         // The wing surges ahead of the pilot or falls behind.
         let pitch = -f.pitch + 0.012 * sin(t * 1.3)
         wing.simdOrientation = simd_quatf(angle: clamp(pitch, -1.1, 1.1) + limp * 0.05 * sin(t * 11), axis: V3(1, 0, 0))
         wing.simdScale = V3(1, 1, 1)
         // The body hangs from the lines, so it tilts with them, and shifts its weight into the turn.
         pilot.simdOrientation = simd_quatf(angle: clamp(pitch, -0.9, 0.9) * 0.8 + limp * 0.06 * sin(t * 6), axis: V3(1, 0, 0))
-            * simd_quatf(angle: -0.14 * f.weight * (1 - e) + clamp(f.rollRate * 0.16, -0.35, 0.35), axis: V3(0, 0, 1))
+            * simd_quatf(angle: -0.14 * f.weight * (1 - e) - f.sway, axis: V3(0, 0, 1))
     }
     /// For the other pilots in the sky.
     func circle(_ c: V3, _ r: Float, _ a: Float) {

@@ -8,7 +8,7 @@ let branches = ["WING", "GEAR", "PILOT", "BOOST"]
 let skills: [Skill] = [
     Skill(id: "w1", name: "Crisp Profile", desc: "Cleaner airfoil: you sink 10% slower.", icon: "wind", cost: 60, col: 0, row: 0, needs: []),
     Skill(id: "w2", name: "Race Bar", desc: "Bar reaches the full 60 km/h and wastes less height.", icon: "gauge.with.needle", cost: 140, col: 0, row: 1, needs: ["w1"]),
-    Skill(id: "w3", name: "Carving Tips", desc: "Tighter circles that lose less height. New Spectra colours.", icon: "arrow.triangle.2.circlepath", cost: 260, col: 0, row: 2, needs: ["w2"]),
+    Skill(id: "w3", name: "Carving Tips", desc: "Tighter circles that lose less height.", icon: "arrow.triangle.2.circlepath", cost: 260, col: 0, row: 2, needs: ["w2"]),
     Skill(id: "w4", name: "Comp Wing", desc: "A long, slender race wing: another 20% less sink.", icon: "trophy.fill", cost: 480, col: 0, row: 3, needs: ["w3", "g3"]),
     Skill(id: "g1", name: "Pod Harness", desc: "Tuck your legs into a cocoon: cruise 10% faster.", icon: "figure.seated.side", cost: 60, col: 1, row: 0, needs: []),
     Skill(id: "g2", name: "Thermal Sniffer", desc: "Thermals feel 20% wider and stronger.", icon: "tornado", cost: 140, col: 1, row: 1, needs: ["g1"]),
@@ -27,21 +27,33 @@ let skills: [Skill] = [
 /// What the owned skills do to a flight.
 struct Perks {
     var owned: Set<String> = []
+    var wing = Wing.white
+    init(owned: Set<String> = [], mini: Bool = false, wing: Wing = .white) { self.owned = owned; self.wing = mini ? .mini : wing }
+    /// The mini wing: small, fast and lively, and it sinks more.
+    var mini: Bool { get { wing == .mini } set { if newValue { wing = .mini } else if wing == .mini { wing = .white } } }
+    private var manner: Wing.Manner { wing.manner }
     func has(_ s: String) -> Bool { owned.contains(s) }
     static let all = Perks(owned: Set(skills.map(\.id)))
 
     var sink: Float { (has("w1") ? 0.9 : 1) * (has("w4") ? 0.8 : 1) }
-    var barSpeed: Float { has("w2") ? 5.6 : 3.8 }
+    var barSpeed: Float { mini ? (has("w2") ? 10.2 : 8.7) : has("w2") ? 5.6 : 3.8 }
     var barDrag: Float { has("w2") ? 0.6 : 1 }
-    var turn: Float { (has("w3") ? 1.35 : 1.1) * (has("g1") ? 1.2 : 1) }
+    var turn: Float { (has("w3") ? 1.35 : 1.1) * (has("g1") ? 1.2 : 1) * manner.turn }
     var turnLoss: Float { has("w3") ? 0.7 : 1.3 }
-    var trim: Float { has("g1") ? 11.8 : 10.8 }
+    var trim: Float { (has("g1") ? 11.8 : 10.8) * manner.speed }
+    var topSpeed: Float { (mini ? 120 : 60) / 3.6 }
+    /// Tames the brakes of the faster mini, so that holding a turn circles instead of diving.
+    var bite: Float { mini ? 1.30 * (10.8 / trim) * (10.8 / trim) : 1 }
+    /// Glide compared with the big wing at the same settings.
+    var reach: Float { mini ? manner.glide : trim / 10.8 * manner.glide }
+    /// How well it resists folding.
+    var firm: Float { manner.firm }
     var thermal: Float { has("g2") ? 1.2 : 1 }
     /// How far above the opening a pass still counts.
     var over: Float { has("g3") ? 15 : 3 }
     var day: Float { has("g4") ? 630 : 540 }
-    var roll: Float { has("p1") ? 3.2 : 2.2 }
-    var soft: Float { has("p2") ? 1.4 : 1 }
+    var roll: Float { (has("p1") ? 3.2 : 2.2) * manner.roll }
+    var soft: Float { (has("p2") ? 1.4 : 1) * manner.soft }
     var stallTime: Float { has("p2") ? 5 : 2.6 }
     var maxBoosts: Int { (has("b1") ? 1 : 0) + (has("b2") ? 1 : 0) }
     var boostTime: Float { has("b4") ? 2.6 : 1.8 }
@@ -63,6 +75,8 @@ final class Progress {
         }
         feathers = d.integer(forKey: "feathers")
         perks.owned = Set(d.stringArray(forKey: "skills") ?? []).intersection(skills.map(\.id))
+        // Earlier versions knew three wings, kept as two switches
+        perks.wing = (d.object(forKey: "wing") as? Int).flatMap(Wing.init) ?? (d.bool(forKey: "mini") ? .mini : d.bool(forKey: "spectra") ? .spectra : .white)
     }
     /// For screenshots and simulations.
     convenience init(feathers: Int, perks: Perks) {
@@ -74,7 +88,10 @@ final class Progress {
         guard save else { return }
         UserDefaults.standard.set(feathers, forKey: "feathers")
         UserDefaults.standard.set(perks.owned.sorted(), forKey: "skills")
+        UserDefaults.standard.set(perks.wing.rawValue, forKey: "wing")
     }
+    /// The next wing on the rack.
+    func swapWing() { perks.wing = perks.wing.next; store() }
     func earn(_ n: Int) { feathers += n; store() }
 
     enum Status { case owned, buyable, tooDear, locked }

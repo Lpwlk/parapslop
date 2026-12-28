@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Downloads real terrain for Parapslop from IGN's open data (Licence Ouverte 2.0) into Maps/.
-Usage: python3 tools/maps.py [map id ...]     Needs curl and ImageMagick. Uses no account or key."""
+Usage: python3 tools/maps.py [--detail | --roads] [map id ...]     --detail only adds the sharp heights to maps that are already there, --roads only the roads and the backdrop photo. Needs curl and ImageMagick. Uses no account or key."""
 import array, json, math, os, subprocess, sys, zlib
 from concurrent.futures import ThreadPoolExecutor
 HALF, FAR = 4800, 16000             # playable square and backdrop, metres from the centre
@@ -17,16 +17,19 @@ def l93(lon, lat):
 # centre and launch in Lambert 93, launch heading in degrees, field: rough position of the landing (the flattest open spot nearby is used)
 MAPS = {
  "midi":    dict(name="Aiguille du Midi", place="Chamonix", centre=(1000700, 6541000), launch=(1001500, 6538482), look=70, field=l93(6.8765, 45.9310), reach=1000, day=2.2, cloud=4350),
- "surcou":  dict(name="Sur Cou", place="La Roche-sur-Foron", centre=(957200, 6553600), launch=(958800, 6552180), look=320, field=l93(6.3150, 46.0600), reach=2200, day=1.3, cloud=2350),
- "forclaz": dict(name="Col de la Forclaz", place="Lac d'Annecy", centre=(949900, 6529300), launch=(952054, 6529014), look=300, field=l93(6.2222, 45.7815), reach=500, day=1.2, cloud=2250),
- "plaine":  dict(name="Plaine Joux", place="Passy, Mont Blanc", centre=(988300, 6543600), launch=(989578, 6545754), look=190, field=l93(6.7000, 45.9235), reach=800, day=1.3, cloud=2900),
+ "surcou":  dict(name="Sur Cou", place="La Roche-sur-Foron", centre=(957200, 6553600), launch=(958794, 6552162), look=300, field=l93(6.3150, 46.0600), reach=2200, day=1.3, cloud=2350),
+ "forclaz": dict(name="Col de la Forclaz", place="Lac d'Annecy", centre=(949900, 6529300), launch=(952026, 6528950), look=265, field=l93(6.2222, 45.7815), reach=500, day=1.2, cloud=2250),
+ "plaine":  dict(name="Plaine Joux", place="Passy, Mont Blanc", centre=(988300, 6543600), launch=(989580, 6545717), look=175, field=l93(6.7000, 45.9235), reach=800, day=1.3, cloud=2900),
+ # Two take-offs, as marked by the FFVL: Sud beside the tourist office, Nord ("la moquette") below the funicular
+ "hilaire": dict(name="Saint-Hilaire", place="Chartreuse, Lumbin", centre=tuple(round(v / 100) * 100 for v in l93(5.8900, 45.3075)), launch=l93(5.89069, 45.31025), look=160, field=l93(5.90634, 45.30217), reach=150, day=1.2, cloud=2350,
+                 starts=[("Sud", l93(5.89069, 45.31025), 160), ("Nord", l93(5.88780, 45.30680), 70)]),
 }
 
 def curl(url, out):
     if os.path.exists(out) and os.path.getsize(out) > 500: return       # kept from an earlier run
     for k in range(4):
-        r = subprocess.run(["curl", "-sS", "-f", "-m", "150", "-o", out, url], capture_output=True, text=True)
-        if r.returncode == 0 and os.path.getsize(out) > 500: return
+        r = subprocess.run(["curl", "-sS", "-f", "-m", "150", "-o", out + ".part", url], capture_output=True, text=True)
+        if r.returncode == 0 and os.path.getsize(out + ".part") > 500: os.replace(out + ".part", out); return
     sys.exit(f"download failed: {r.stderr} {url}")
 
 def grid(layer, c, half, step, tmp, tag, cut=1):
@@ -63,10 +66,10 @@ def wfs(layer, c, half, tmp, extra="", cap=20000):
         url = "https://data.geopf.fr/wfs/ows"
         for k in range(4):
             if os.path.exists(f) and os.path.getsize(f) > 50: break
-            r = subprocess.run(["curl", "-sS", "-f", "-m", "120", "-G", url, "-o", f] + sum((["--data-urlencode", x] for x in [
+            r = subprocess.run(["curl", "-sS", "-f", "-m", "120", "-G", url, "-o", f + ".part"] + sum((["--data-urlencode", x] for x in [
                 "SERVICE=WFS", "VERSION=2.0.0", "REQUEST=GetFeature", "OUTPUTFORMAT=application/json", "SRSNAME=EPSG:2154",
                 f"TYPENAMES=BDTOPO_V3:{layer}", "SORTBY=cleabs", f"CQL_FILTER={q}", "COUNT=5000", f"STARTINDEX={len(got)}"]), []))
-            if r.returncode == 0: break
+            if r.returncode == 0: os.replace(f + ".part", f); break
         else: sys.exit(f"no {layer}")
         d = json.load(open(f))["features"]; got += d
         if len(d) < 5000: break
@@ -103,7 +106,7 @@ def build(id):
     with ThreadPoolExecutor(4) as ex:
         jobs = dict(h=ex.submit(grid, HR, c, HALF, STEP, tmp, "h", 2), l=ex.submit(grid, LIDAR % "MNT", c, HALF, STEP, tmp, "l", 2), t=ex.submit(grid, LIDAR % "MNH", c, HALF, STEP, tmp, "t", 2),
                     f=ex.submit(grid, HR, c, FAR, FSTEP, tmp, "f"), g=ex.submit(grid, "ELEVATION.ELEVATIONGRIDCOVERAGE.SRTM3", c, FAR, FSTEP, tmp, "g"),
-                    p=ex.submit(photo, c, HALF, PHOTO, 2, tmp, "p", f"{out}/photo.jpg", 84), q=ex.submit(photo, c, FAR, 2048, 1, tmp, "q", f"{out}/far.jpg", 82),
+                    p=ex.submit(photo, c, HALF, PHOTO, 2, tmp, "p", f"{out}/photo.jpg", 84), 
                     b=ex.submit(wfs, "batiment", c, HALF, tmp), w=ex.submit(wfs, "surface_hydrographique", c, HALF, tmp),
                     k=ex.submit(wfs, "transport_par_cable", c, HALF, tmp), o=ex.submit(wfs, "detail_orographique", c, FAR, tmp, " AND toponyme IS NOT NULL AND nature IN ('Pic','Sommet','Col')"))
         r = {k: v.result() for k, v in jobs.items()}
@@ -199,9 +202,10 @@ def build(id):
     for p in peaks:                     # the highest in each neighbourhood
         if all(math.dist(p[1:3], q[1:3]) > (900 if max(map(abs, p[1:3])) < HALF else 2200) for q in keep): keep.append(p)
     L = W(*m["launch"])
-    # Sharp photos (30 cm a pixel) where you are close to the ground, and a mask of rivers and lakes
+    # Launch and landing, where the ground is known every metre, and a mask of rivers and lakes
+    S = [(name, W(*at), look) for name, at, look in m.get("starts", [("", m["launch"], m["look"])])]
     spots = [(L[0] + 180 * math.sin(math.radians(m["look"])), L[1] - 180 * math.cos(math.radians(m["look"]))), (best[1], best[2])]
-    for k, q in enumerate(spots): photo((c[0] + q[0], c[1] - q[1]), 600, 4096, 1, tmp, f"n{k}", f"{out}/near{k}.jpg", 80)
+    if len(S) > 1: spots[0] = tuple(sum(q[k] + 100 * (math.sin(math.radians(a)), -math.cos(math.radians(a)))[k] for _, q, a in S) / len(S) for k in (0, 1))     # one sharp square for all take-offs
     wet = bytearray(n * n)
     for x in r["w"]:
         if "glacier" in (x["properties"].get("nature") or "").lower(): continue
@@ -212,13 +216,82 @@ def build(id):
                 for a, b in zip(xs[::2], xs[1::2]):
                     for i in range(max(0, round(a)), min(n - 1, round(b)) + 1): wet[j*n+i] = 255
     open(f"{out}/water.z", "wb").write(zlib.compress(bytes(wet), 6))
-    json.dump(dict(name=m["name"], place=m["place"], spots=[[round(v, 1) for v in q] for q in spots], base=round(base, 1), lake=bool(lake), launch=L, look=m["look"], field=[round(best[1], 1), round(best[2], 1)], day=m["day"], cloud=m["cloud"],
+    json.dump(dict(name=m["name"], place=m["place"], spots=[[round(v, 1) for v in q] for q in spots], base=round(base, 1), lake=bool(lake), launch=L, look=m["look"], **(dict(starts=[dict(name=n_, pos=q, look=a) for n_, q, a in S]) if len(S) > 1 else {}), field=[round(best[1], 1), round(best[2], 1)], day=m["day"], cloud=m["cloud"],
                    buildings=B, cables=cables, peaks=[p[:4] for p in keep[:70]]), open(f"{out}/map.json", "w"), ensure_ascii=False, separators=(",", ":"))
     a, b = round((L[0] + HALF) / STEP), round((L[1] + HALF) / STEP)
     json.dump(dict(name=m["name"], place=m["place"], launch=round(h[b*n+a]), landing=round(best[3])), open(f"{out}/card.json", "w"), ensure_ascii=False)
     print(f"{id}: heights {min(h):.0f}..{max(h):.0f} m, launch {h[b*n+a]:.0f} m, landing {best[3]:.0f} m (roughness {best[0]:.1f}, {math.dist(L, best[1:3])/1000:.1f} km away), "
           f"{len(B)} buildings, {len(cables)} lifts, {len(keep)} peaks, {holes} border points, {gaps/len(h):.1%} without LiDAR, trees on {sum(v > 20 for v in can)/len(can):.0%}", flush=True)
 
+def unpack(f):
+    a = array.array('H'); a.frombytes(zlib.decompress(open(f, "rb").read())); return a
+
+def store(f, data):
+    """Written whole or not at all, so a failed run never damages a map."""
+    open(f + ".new", "wb").write(zlib.compress(data.tobytes(), 9)); os.replace(f + ".new", f)
+
+def detail(id):
+    """Heights every metre around launch and landing (fine0.z, fine1.z), and a backdrop twice as sharp (far25.z)."""
+    c = MAPS[id]["centre"]; out = f"Maps/{id}"; tmp = f"{os.environ.get('TMPDIR', '/tmp').rstrip('/')}/parapslop-{id}"
+    os.makedirs(tmp, exist_ok=True)
+    info = json.load(open(f"{out}/map.json")); base = info["base"]
+    bad = lambda v: not (-50 < v < 5000)
+    def sampler(name, half, step):
+        a = unpack(f"{out}/{name}"); n = int(2 * half / step) + 1
+        def at(x, z):
+            u, v = min(max((x + half) / step, 0), n - 1.001), min(max((z + half) / step, 0), n - 1.001); i, j = int(u), int(v); p, q = u - i, v - j; k = j * n + i
+            return ((a[k] * (1 - p) + a[k + 1] * p) * (1 - q) + (a[k + n] * (1 - p) + a[k + n + 1] * p) * q) / 10 - 100
+        return at
+    ground, far = sampler("ground.z", HALF, STEP), sampler("far.z", FAR, FSTEP)
+    LIDAR, R, origins = "IGNF_LIDAR-HD_MNT_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93", 600, []
+    for k, s in enumerate(info["spots"]):
+        g, n = grid(LIDAR, (c[0] + s[0], c[1] - s[1]), R, 1, tmp, f"fine{k}", 2)
+        holes = 0
+        for j in range(n):
+            for i in range(n):
+                old = ground(s[0] - R + i, s[1] - R + j); v = g[j * n + i]
+                # Water keeps its bed from the coarse map; so do holes and anything that disagrees wildly
+                if bad(v) or old < -0.3 or abs(v - base - old) > 40: g[j * n + i] = old; holes += 1
+                else: g[j * n + i] = v - base
+        lo = min(g); origins.append(round(lo, 2))
+        if max(g) - lo > 1300: sys.exit(f"{id}: patch {k} is too tall to store")
+        store(f"{out}/fine{k}.z", array.array('H', (round((v - round(lo, 2)) * 50) for v in g)))
+        print(f"{id}: patch {k} {n} x {n}, {lo:.0f}..{max(g):.0f} m, {holes / len(g):.1%} from the coarse map", flush=True)
+    g, n = grid("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES", c, FAR, 25, tmp, "far25", 2)
+    for j in range(n):
+        for i in range(n):
+            v = g[j * n + i]
+            if bad(v): v = far(i * 25 - FAR, j * 25 - FAR) + base
+            g[j * n + i] = v
+    store(f"{out}/far25.z", array.array('H', (max(0, min(65535, round((v - base + 100) * 10))) for v in g)))
+    json.dump(dict(step=0.02, origins=origins), open(f"{out}/detail.json", "w"))
+    print(f"{id}: backdrop {n} x {n}, folder {sum(os.path.getsize(os.path.join(out, x)) for x in os.listdir(out)) / 1e6:.0f} MB", flush=True)
+
+def roads(id):
+    """Roads and tracks as lines with their width (roads.json), and the photo of the backdrop (far.jpg)."""
+    c = MAPS[id]["centre"]; out = f"Maps/{id}"; tmp = f"{os.environ.get('TMPDIR', '/tmp').rstrip('/')}/parapslop-{id}"
+    os.makedirs(tmp, exist_ok=True)
+    with ThreadPoolExecutor(2) as ex:
+        far = ex.submit(photo, c, FAR, 4096, 2, tmp, "far4k", f"{tmp}/far4k.jpg", 84); got = ex.submit(wfs, "troncon_de_route", c, HALF, tmp).result(); far.result()
+    R = []
+    for x in got:
+        p = x["properties"]; nat = p.get("nature") or ""
+        try: level = int(p.get("position_par_rapport_au_sol") or 0)
+        except ValueError: level = 0
+        if level < 0 or p.get("fictif") or nat == "Escalier": continue       # tunnels, and lines that only join others up
+        path, paved = nat == "Sentier", nat not in ("Sentier", "Chemin", "Route empierrée")
+        wide = 1.5 if path else max(2.6, float(p.get("largeur_de_chaussee") or (3.5 if paved else 2.6))) + (0.6 if paved else 0)
+        for l in lines(x["geometry"]):
+            q = simplify([(a[0] - c[0], c[1] - a[1]) for a in l], 0.25)
+            R.append([round(wide, 1), int(paved)] + [round(v, 1) for a in q for v in a])
+    json.dump(R, open(f"{out}/roads.json.new", "w"), separators=(",", ":")); os.replace(f"{out}/roads.json.new", f"{out}/roads.json")
+    os.replace(f"{tmp}/far4k.jpg", f"{out}/far.jpg")
+    print(f"{id}: {len(R)} roads, {os.path.getsize(f'{out}/roads.json') / 1e3:.0f} kB, backdrop photo {os.path.getsize(f'{out}/far.jpg') / 1e6:.1f} MB", flush=True)
+
 if __name__ == "__main__":
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    for id in sys.argv[1:] or MAPS: build(id)
+    ids = [a for a in sys.argv[1:] if not a.startswith("--")] or list(MAPS)
+    for id in ids:
+        if "--detail" not in sys.argv and "--roads" not in sys.argv: build(id)
+        if "--roads" not in sys.argv: detail(id)
+        if "--detail" not in sys.argv: roads(id)

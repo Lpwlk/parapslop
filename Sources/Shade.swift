@@ -6,6 +6,9 @@ import simd
 /// whenever the sun has moved a little, and hands the shaders a map of what is still lit.
 final class Shade {
     let near: MTLTexture, far: MTLTexture
+    /// Up to which height the air over each point is in shadow, over the whole backdrop (or the invented valley). 0 to 1 is -400 to 5600 m.
+    let tall: MTLTexture
+    var tallHalf: Float { w.real == nil ? w.half : RealMap.far }
     private let w: World, n: Int, queue = DispatchQueue(label: "shade", qos: .utility)
     private var last = V3(), busy = false
     private let lock = NSLock()
@@ -14,6 +17,8 @@ final class Shade {
         self.w = w; n = w.cells + 1
         func tex(_ k: Int) -> MTLTexture { Look.texture(k, k, .r8Unorm, bytes: [UInt8](repeating: 255, count: k * k), row: k, mips: false) }
         near = tex(n); far = tex(w.real == nil ? 4 : RealMap.farN)
+        let k = w.real == nil ? n : RealMap.farN
+        tall = Look.texture(k, k, .r16Unorm, bytes: [UInt16](repeating: 0, count: k * k), row: k * 2, mips: false)
     }
     func update(_ sun: V3, now: Bool = false) {
         lock.lock(); defer { lock.unlock() }
@@ -23,10 +28,12 @@ final class Shade {
             var edge: [Float]?
             if let m = w.real {
                 let e = sweep(m.farHeights, RealMap.farN, RealMap.farStep, sun, nil)
-                put(e, m.farHeights, RealMap.farN, 40, far)
+                put(e, m.farHeights, RealMap.farN, 40, far); lift(e, RealMap.farN)
                 edge = e
             }
-            put(sweep(w.hs, n, w.cell, sun, edge), w.hs, n, 7, near)
+            let s = sweep(w.hs, n, w.cell, sun, edge)
+            put(s, w.hs, n, 7, near)
+            if w.real == nil { lift(s, n) }
             lock.lock(); busy = false; lock.unlock()
         }
         if now { queue.async(execute: job); lock.unlock(); queue.sync {}; lock.lock() } else { queue.async(execute: job) }
@@ -60,6 +67,10 @@ final class Shade {
             }
         }
         return out
+    }
+    private func lift(_ s: [Float], _ n: Int) {
+        let px = s.map { UInt16(clamp(($0 + 400) / 6000, 0, 1) * 65535) }
+        tall.replace(region: MTLRegionMake2D(0, 0, n, n), mipmapLevel: 0, withBytes: px, bytesPerRow: n * 2)
     }
     private func put(_ s: [Float], _ h: [Float], _ n: Int, _ soft: Float, _ t: MTLTexture) {
         var px = [UInt8](repeating: 0, count: n * n)

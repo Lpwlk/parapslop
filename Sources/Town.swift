@@ -1,7 +1,7 @@
 import SceneKit
 import simd
 
-/// Buildings, lifts and forests of the real places.
+/// Buildings and lifts of the real places.
 extension Scenery {
     /// Cuts a footprint into triangles.
     private static func triangles(_ q: [V2]) -> [(Int, Int, Int)] {
@@ -26,14 +26,41 @@ extension Scenery {
         return out
     }
 
+    /// One colour for each roof: its average in the photo, kept within what tiles, slate and gravel look like.
+    private func roofColours(_ m: RealMap) -> [V3] {
+        let grey = Mesh.rgb(0x8A8580)
+        guard let img = m.thumbnail("photo.jpg", 2048), img.width == img.height else { return m.info.buildings.map { _ in grey } }
+        let n = img.width
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        px.withUnsafeMutableBytes { b in
+            CGContext(data: b.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+                .draw(img, in: CGRect(x: 0, y: 0, width: n, height: n))
+        }
+        let linear = (0..<256).map { pow(Float($0) / 255, 2.2) }, size = RealMap.half * 2 / Float(n)
+        return m.info.buildings.map { b in
+            let q = stride(from: 1, to: b.count - 1, by: 2).map { V2(b[$0], b[$0 + 1]) }, mid = q.reduce(V2(), +) / Float(q.count)
+            let lo = q.reduce(q[0]) { simd_min($0, $1) }, hi = q.reduce(q[0]) { simd_max($0, $1) }
+            func cell(_ v: Float) -> Int { min(max(Int((v + RealMap.half) / size), 0), n - 1) }
+            func read(_ i: Int, _ j: Int) -> V3 { let k = (j * n + i) * 4; return V3(linear[Int(px[k])], linear[Int(px[k + 1])], linear[Int(px[k + 2])]) }
+            var sum = V3(), hits: Float = 0
+            for j in cell(lo.y)...cell(hi.y) { for i in cell(lo.x)...cell(hi.x) where RealMap.inside((V2(Float(i), Float(j)) + 0.5) * size - RealMap.half, q) { sum += read(i, j); hits += 1 } }
+            var c = hits > 0 ? sum / hits : read(cell(mid.x), cell(mid.y))
+            let l = max(dot(c, V3(0.3, 0.6, 0.1)), 0.02), warm = smooth(0.05, 0.35, (c.x - c.z) / l), want = clamp(l * 0.95, 0.07, 0.34)
+            c = simd_mix(V3(0.98, 1.0, 1.03), simd_mix(V3(1.22, 0.95, 0.72), V3(1.62, 0.80, 0.52), V3(repeating: smooth(0.35, 0.8, (c.x - c.z) / l))), V3(repeating: warm))
+            return c * want
+        }
+    }
+
     func town(_ m: RealMap) {
         var near = Tiles(), far = Tiles()
         near.size = 480; far.size = 480
         let walls = [0xEDE6D8, 0xF3EFE6, 0xE4D6BE, 0xD9C8AC, 0xF0E2CC, 0xC9B79C].map { Mesh.rgb($0) }
+        let tops = roofColours(m)
         for (index, b) in m.info.buildings.enumerated() {
             var q = stride(from: 1, to: b.count - 1, by: 2).map { V2(b[$0], b[$0 + 1]) }
             let c = q.reduce(V2(), +) / Float(q.count), hs = q.map { world.height($0.x, $0.y) }, lo = hs.min()!, base = hs.max()!, top = max(base, lo + 1) + clamp(b[0], 2.5, 60)
-            let key = V3(c.x, 0, c.y), col = walls[index &* 7 % walls.count]
+            let key = V3(c.x, 0, c.y), plaster = walls[index &* 7 % walls.count]
+            var col = plaster
             var w = Mesh(), simple = Mesh()
             func quad(_ m: inout Mesh, _ v: [V3], _ n: V3, _ t: [V2]) {
                 // Same winding as the normal, so culling and shading agree
@@ -55,6 +82,7 @@ extension Scenery {
                 quad(&w, ring, n, tex)
             }
             simple = w
+            col = tops[index]
             func roof(_ m: inout Mesh, _ v: [V3]) {
                 var n = normalize(cross(v[1] - v[0], v[2] - v[0])); if n.y < 0 { n = -n }
                 quad(&m, v, n, v.map { V2($0.x, $0.z) })
@@ -72,6 +100,7 @@ extension Scenery {
                     func put(_ m: inout Mesh) { roof(&m, [g[0], g[1], r0, r1]); roof(&m, [g[2], g[3], r1, r0]) }
                     if k == 0 { put(&w) } else { put(&simple) }
                 }
+                col = plaster
                 for (a, e, r) in [(q[1], q[2], r0), (q[3], q[0], r1)] {             // gable ends
                     let l = distance(a, e); var n = V3((e - a).y / l, 0, -(e - a).x / l)
                     if dot(V2(n.x, n.z), (a + e) / 2 - c) < 0 { n = -n }
@@ -86,9 +115,9 @@ extension Scenery {
             join(&near, w); join(&far, simple)
         }
         let mt = material()
-        mt.shaderModifiers = [.surface: Look.town(world), .fragment: Look.longHaze.replacingOccurrences(of: "#pragma body", with: "#pragma arguments\n\(Look.lightArgs)\n#pragma body")]
+        mt.shaderModifiers = [.surface: Look.town(world), .fragment: Look.hazeAlone]
         Look.follow(mt)
-        mt.setValue(Look.prop(ground.photo!), forKey: "photoT")
+        mt.setValue(Look.prop(Look.noise), forKey: "noiseT"); mt.setValue(Look.prop(Look.materials), forKey: "matT")
         near.attach(to: root, mt, far: far, beyond: 1500)
     }
 
@@ -141,22 +170,9 @@ extension Scenery {
         root.addChildNode(steelwork.node(Scenery.props))
     }
 
-    func woods(_ m: RealMap) {
+    /// Real meadows take the colour of the photo, and stop under the trees.
+    func meadow(_ m: RealMap) {
         let tex = Look.texture(RealMap.n, RealMap.n, .r8Unorm, bytes: m.canopy, row: RealMap.n, mips: false)
-        let tiers = [Look.forestNode(world, spacing: 7, count: 62, sides: 9, rings: Array(0...7), from: 0, to: 205, shadow: false),
-                     // Casts the shadows of the trees above, with a fraction of the triangles
-                     Look.forestNode(world, spacing: 7, count: 62, sides: 5, rings: [0, 4, 7], from: 0, to: 205, shadow: true),
-                     Look.forestNode(world, spacing: 8.5, count: 100, sides: 5, rings: [0, 1, 2, 4, 5, 7], from: 188, to: 420, shadow: false),
-                     Look.forestNode(world, spacing: 13, count: 176, sides: 4, rings: [0, 3, 7], from: 390, to: 1130, shadow: false)]
-        tiers[1].0.categoryBitMask = shadowCategory
-        for (n, mt) in tiers {
-            mt.setValue(Look.prop(tex), forKey: "treeT")
-            mt.setValue(Look.prop(ground.shade.near), forKey: "litT")
-            mt.setValue(Look.prop(ground.heightTex), forKey: "heightT")
-            mt.setValue(Look.prop(ground.photo!), forKey: "photoT")
-            root.addChildNode(n)
-            forests.append(mt)
-        }
-        for (t, key) in [(tex, "treeT"), (ground.photo!, "photoT"), (ground.near[0], "near0T"), (ground.near[1], "near1T")] { grass.mat.setValue(Look.prop(t), forKey: key) }
+        for (t, key) in [(tex, "treeT"), (ground.photo!, "photoT"), (ground.roads!.edge, "roadT")] { grass.mat.setValue(Look.prop(t), forKey: key) }
     }
 }

@@ -38,14 +38,14 @@ final class Hangar: SKNode {
         removeAllChildren()
         let S = Hangar.size
         let bg = SKShapeNode(rect: CGRect(x: -S.width / 2, y: -S.height / 2, width: S.width, height: S.height), cornerRadius: 24)
-        bg.fillColor = NSColor(srgbRed: 0.035, green: 0.06, blue: 0.13, alpha: 0.96)
-        bg.strokeColor = NSColor(white: 1, alpha: 0.18)
+        bg.fillColor = Theme.solid
+        bg.strokeColor = Theme.edge
         addChild(bg)
-        text("HANGAR", 32, -S.width / 2 + 28, S.height / 2 - 40, 0xFFFFFF)
-        text("\(p.feathers) feathers", 22, S.width / 2 - 28, S.height / 2 - 36, 0xFFE27A, .right)
-        text("1 per 10 points flown", 13, S.width / 2 - 28, S.height / 2 - 58, 0x9FB0D0, .right, bold: false)
-        let tint = [0x2F8FE0, 0x22A06B, 0xE0662F, 0xB04AD8]
-        for (i, b) in branches.enumerated() { text(b, 15, (CGFloat(i) - 1.5) * (cw + gx), 172 + ch / 2 + 20, 0xDDE6F7, .center) }
+        text("HANGAR", 32, -S.width / 2 + 28, S.height / 2 - 40, 0xFFF1E0)
+        text("\(p.feathers) feathers", 22, S.width / 2 - 28, S.height / 2 - 36, 0xFFB347, .right)
+        text("1 per 10 points flown", 13, S.width / 2 - 28, S.height / 2 - 58, 0xC9A98A, .right, bold: false)
+        let tint = [0xE8741E, 0xB8501C, 0xC98A24, 0xA83A2A]
+        for (i, b) in branches.enumerated() { text(b, 15, (CGFloat(i) - 1.5) * (cw + gx), 172 + ch / 2 + 20, 0xF6E6D2, .center) }
 
         for s in skills {
             for n in s.needs {
@@ -53,7 +53,7 @@ final class Hangar: SKNode {
                 path.move(to: CGPoint(x: a.x, y: a.y - ch / 2)); path.addLine(to: CGPoint(x: b.x, y: b.y + ch / 2))
                 let l = SKShapeNode(path: path)
                 l.lineWidth = 5
-                l.strokeColor = p.perks.has(n) ? hexColor(0xFFE27A) : NSColor(white: 1, alpha: 0.25)
+                l.strokeColor = p.perks.has(n) ? hexColor(0xFFB347) : NSColor(white: 1, alpha: 0.25)
                 l.zPosition = 1
                 addChild(l)
             }
@@ -62,8 +62,8 @@ final class Hangar: SKNode {
             let c = center(s), st = p.status(s), on = st == .owned, open = st != .locked
             let card = SKShapeNode(rect: CGRect(x: -cw / 2, y: -ch / 2, width: cw, height: ch), cornerRadius: 14)
             card.position = c
-            card.fillColor = on ? hexColor(tint[s.col]) : hexColor(open ? 0x26355A : 0x151C30)
-            card.strokeColor = i == selected ? .white : st == .buyable ? hexColor(0xFFE27A) : NSColor(white: 1, alpha: 0.15)
+            card.fillColor = on ? hexColor(tint[s.col]) : hexColor(open ? 0x3D2716 : 0x20150C)
+            card.strokeColor = i == selected ? hexColor(Theme.amber) : st == .buyable ? hexColor(0xFFB347) : NSColor(white: 1, alpha: 0.15)
             card.lineWidth = i == selected ? 4 : 2
             card.zPosition = 2
             addChild(card)
@@ -73,23 +73,23 @@ final class Hangar: SKNode {
             sp.alpha = open ? 1 : 0.35
             sp.zPosition = 3
             addChild(sp)
-            text(s.name, 14.5, c.x - cw / 2 + 14, c.y - 16, open ? 0xFFFFFF : 0x76829E)
+            text(s.name, 14.5, c.x - cw / 2 + 14, c.y - 16, open ? 0xFFF1E0 : 0x8A735C)
             let note = on ? "Owned" : st == .locked ? "Locked" : "\(s.cost)"
-            text(note, on || st == .locked ? 13 : 18, c.x + cw / 2 - 14, c.y + 20, on ? 0xFFFFFF : st == .buyable ? 0xFFE27A : 0x8D9ABA, .right)
+            text(note, on || st == .locked ? 13 : 18, c.x + cw / 2 - 14, c.y + 20, on ? 0xFFF1E0 : st == .buyable ? 0xFFB347 : 0xB09678, .right)
         }
         let s = skills[selected], y = -S.height / 2
-        text(s.name, 20, -S.width / 2 + 28, y + 76, 0xFFFFFF)
-        text(s.desc, 15, -S.width / 2 + 28, y + 50, 0xC9D6EE, bold: false)
+        text(s.name, 20, -S.width / 2 + 28, y + 76, 0xFFF1E0)
+        text(s.desc, 15, -S.width / 2 + 28, y + 50, 0xE8D3BC, bold: false)
         let missing = s.needs.filter { !p.perks.has($0) }.compactMap { n in skills.first { $0.id == n }?.name }
         let act: (String, Int) = {
             switch p.status(s) {
             case .owned: return ("Fitted and ready", 0x7CF29A)
-            case .buyable: return ("SPACE to unlock for \(s.cost)", 0xFFE27A)
+            case .buyable: return ("SPACE to unlock for \(s.cost)", 0xFFB347)
             case .tooDear: return ("\(s.cost - p.feathers) more feathers needed", 0xFFB067)
             case .locked: return ("Needs " + missing.joined(separator: " and "), 0xFF9A8B)
             }
         }()
         text(act.0, 16, -S.width / 2 + 28, y + 24, act.1)
-        text("Arrows or click to browse    T or Esc to leave", 13, S.width / 2 - 28, y + 24, 0x9FB0D0, .right, bold: false)
+        text("Arrows or click to browse    T or Esc to leave", 13, S.width / 2 - 28, y + 24, 0xC9A98A, .right, bold: false)
     }
 }

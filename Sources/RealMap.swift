@@ -12,11 +12,13 @@ final class RealMap {
             var name: String, pos: V2, alt: Float
             init(from d: Decoder) throws { var c = try d.unkeyedContainer(); name = try c.decode(String.self); pos = V2(try c.decode(Float.self), try c.decode(Float.self)); alt = try c.decode(Float.self) }
         }
+        struct Start: Decodable { var name: String, pos: [Float], look: Float }
+        var starts: [Start]?
         var name: String, place: String, base: Float, lake: Bool, launch: [Float], look: Float, field: [Float], day: Float, cloud: Float
         var buildings: [[Float]], cables: [Lift], peaks: [Peak], spots: [[Float]]
     }
-    static let ids = ["midi", "surcou", "forclaz", "plaine"]
-    static let half: Float = 4800, step: Float = 4, n = 2401, far: Float = 16000, farStep: Float = 50, farN = 641
+    static let ids = ["midi", "surcou", "forclaz", "plaine", "hilaire"]
+    static let half: Float = 4800, step: Float = 4, n = 2401, far: Float = 16000, farStep: Float = 25, farN = 1281, foreignStep: Float = 50, foreignN = 641
     /// Next to the app's other resources, or in the project folder during development.
     static func folder(_ id: String) -> URL? {
         [Bundle.main.resourceURL?.appendingPathComponent("Maps/\(id)"), URL(fileURLWithPath: "Maps/\(id)")].compactMap { $0 }
@@ -25,11 +27,15 @@ final class RealMap {
     static var available: [String] { ids.filter { folder($0) != nil } }
 
     let id: String, dir: URL, info: Info
-    var fine: [Float]
+    let fine: [Float]
+    /// Heights every metre around launch and landing, when the map has them.
+    let sharp: [[Float]]
     let farHeights: [Float], foreign: [UInt8], wet: [UInt8]
-    /// Height of trees in fifths of a metre; roofs have their own grid.
+    /// Height of trees in fifths of a metre.
     var canopy: [UInt8]
-    private(set) var roofs: [UInt8]
+    /// Which building covers a point: its number plus one, 0 for none. And how high each one reaches, known once the ground is.
+    private(set) var roofs: [UInt16]
+    private(set) var tops: [Float] = []
 
     init?(_ id: String) {
         guard let dir = RealMap.folder(id), let j = try? Data(contentsOf: dir.appendingPathComponent("map.json")), let info = try? JSONDecoder().decode(Info.self, from: j) else { return nil }
@@ -42,20 +48,36 @@ final class RealMap {
             guard let d = inflate(f), d.count == n * n * 2 else { return nil }
             return d.withUnsafeBytes { $0.bindMemory(to: UInt16.self).map { Float($0) / 10 - 100 } }
         }
-        guard let h = heights("ground.z", RealMap.n), var f = heights("far.z", RealMap.farN), let c = inflate("trees.z"), let o = inflate("foreign.z"), let wt = inflate("water.z") else { return nil }
+        guard let h = heights("ground.z", RealMap.n), var f = heights("far25.z", RealMap.farN) ?? heights("far.z", RealMap.foreignN).map(RealMap.doubled), let c = inflate("trees.z"), let o = inflate("foreign.z"), let wt = inflate("water.z") else { return nil }
         if info.lake { for i in f.indices { if abs(f[i]) < 1.6 { f[i] = -3 } else if f[i] < 1 { f[i] = 1 } } }        // only the lake lies at its own level
+        struct Detail: Decodable { var step: Float, origins: [Float] }
+        let detail = (try? Data(contentsOf: dir.appendingPathComponent("detail.json"))).flatMap { try? JSONDecoder().decode(Detail.self, from: $0) }
+        let patches = (detail?.origins ?? []).enumerated().compactMap { k, o -> [Float]? in
+            guard let d = inflate("fine\(k).z"), d.count == World.Patch.n * World.Patch.n * 2 else { return nil }
+            return d.withUnsafeBytes { $0.bindMemory(to: UInt16.self).map { Float($0) * detail!.step + o } }
+        }
+        sharp = patches.count == info.spots.count ? patches : []
         self.id = id; self.dir = dir; self.info = info
         fine = h; farHeights = f; canopy = [UInt8](c); foreign = [UInt8](o); wet = [UInt8](wt)
-        roofs = [UInt8](repeating: 0, count: h.count)
-        for b in info.buildings {
+        roofs = [UInt16](repeating: 0, count: h.count)
+        for (index, b) in info.buildings.enumerated() {
             let q = stride(from: 1, to: b.count - 1, by: 2).map { V2(b[$0], b[$0 + 1]) }
             let lo = q.reduce(q[0]) { simd_min($0, $1) }, hi = q.reduce(q[0]) { simd_max($0, $1) }
             func cell(_ v: Float) -> Int { min(max(Int((v + RealMap.half) / RealMap.step), 0), RealMap.n - 1) }
             for j in cell(lo.y)...cell(hi.y) { for i in cell(lo.x)...cell(hi.x) {
                 let p = V2(Float(i), Float(j)) * RealMap.step - RealMap.half
-                if RealMap.inside(p, q) { roofs[j * RealMap.n + i] = UInt8(clamp(b[0] * 5, 0, 250)) }
+                if RealMap.inside(p, q) { roofs[j * RealMap.n + i] = UInt16(index + 1) }
             } }
         }
+    }
+    /// The older 50 m backdrop, stretched to the grid of the new one.
+    private static func doubled(_ a: [Float]) -> [Float] {
+        var out = [Float](repeating: 0, count: farN * farN)
+        for j in 0..<farN { for i in 0..<farN {
+            let y = min(j / 2, foreignN - 1), x = min(i / 2, foreignN - 1), y1 = min(y + j % 2, foreignN - 1), x1 = min(x + i % 2, foreignN - 1)
+            out[j * farN + i] = (a[y * foreignN + x] + a[y * foreignN + x1] + a[y1 * foreignN + x] + a[y1 * foreignN + x1]) / 4
+        } }
+        return out
     }
     static func inside(_ p: V2, _ q: [V2]) -> Bool {
         var a = false, j = q.count - 1
@@ -71,7 +93,21 @@ final class RealMap {
         return Float(g[Int(q.y + 0.5) * RealMap.n + Int(q.x + 0.5)]) / 5
     }
     func trees(_ p: V2) -> Float { at(canopy, p) }
-    func roof(_ p: V2) -> Float { at(roofs, p) }
+    /// Altitude of the roof over a point, or nil beside the buildings.
+    func roof(_ p: V2) -> Float? {
+        let q = (p + RealMap.half) / RealMap.step
+        guard q.x >= 0, q.y >= 0, q.x < Float(RealMap.n - 1), q.y < Float(RealMap.n - 1) else { return nil }
+        let k = roofs[Int(q.y + 0.5) * RealMap.n + Int(q.x + 0.5)]
+        return k == 0 ? nil : tops.isEmpty ? 0 : tops[Int(k) - 1]
+    }
+    /// Same rule as the walls that are drawn: up from the highest corner, plus half the gable of a small house.
+    func raise(_ height: (Float, Float) -> Float) {
+        tops = info.buildings.map { b in
+            let q = stride(from: 1, to: b.count - 1, by: 2).map { V2(b[$0], b[$0 + 1]) }, base = q.map { height($0.x, $0.y) }.max()!
+            let gable: Float = q.count == 4 ? clamp(min(distance(q[0], q[1]), distance(q[1], q[2])) * 0.135, 0.5, 2.5) : 0
+            return base + clamp(b[0], 2.5, 60) + gable
+        }
+    }
     /// Coarse height anywhere in the backdrop.
     func distant(_ p: V2) -> Float {
         let m = RealMap.farN, q = simd_clamp((p + RealMap.far) / RealMap.farStep, V2(), V2(repeating: Float(m - 1) - 0.001)), i = Int(q.x), j = Int(q.y), f = q - V2(Float(i), Float(j))
